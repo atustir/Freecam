@@ -1,6 +1,7 @@
 -- Freecam: LeviLauncher native mod (Android arm64).
 -- Works with the files in src/ and scripts/ (as in the zip) or with everything in the repo root
 -- (flat upload from a phone). The build stops with an error if main.cpp cannot be found.
+-- One "cannot match add_files" warning in the log is normal: it is the layout that is not used.
 --
 -- Build: xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c && xmake -y
 -- Output: build/android/arm64-v8a/release/libFreecam.so and Freecam.levipack
@@ -22,27 +23,27 @@ package_end()
 add_requires("preloader")
 add_requires("nlohmann_json v3.11.3")
 
--- Where is the source? src/main.cpp (zip layout) or main.cpp (flat upload).
-local mainfile = "src/main.cpp"
-local sourcedir = "src"
-if not os.isfile(path.join(os.scriptdir(), mainfile)) then
-    mainfile = "main.cpp"
-    sourcedir = "."
-end
-assert(os.isfile(path.join(os.scriptdir(), mainfile)), "main.cpp not found: put it in src/ or in the repo root")
-
 target("Freecam")
     set_kind("shared")
     set_languages("c++20")
     set_strip("all")
-    add_files(mainfile)
-    add_includedirs(sourcedir)
+    add_files("src/*.cpp")
+    add_files("*.cpp")
+    add_includedirs("src")
+    add_includedirs(".")
     add_packages("preloader", "nlohmann_json")
 
     if is_plat("android") then
         add_cxflags("-fPIC", "-fno-rtti", {force = true})
         add_links("android", "log")
     end
+
+    -- Stop early instead of producing an empty library when main.cpp is not in the repo.
+    on_load(function (target)
+        local found = os.isfile(path.join(os.projectdir(), "src", "main.cpp"))
+            or os.isfile(path.join(os.projectdir(), "main.cpp"))
+        assert(found, "main.cpp not found: put it in src/ or in the repo root")
+    end)
 
     -- Package libFreecam.so + manifest.json into Freecam.levipack next to the library.
     after_build(function (target)
