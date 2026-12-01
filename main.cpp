@@ -1,0 +1,623 @@
+// Freecam - LeviLauncher (Android) native mod for Minecraft Bedrock 1.26.x
+//
+// A detached camera like the Java Edition freecam mods: press the toggle key and the camera
+// stays where it is while you fly it around with the movement keys. Press the toggle key
+// again and the view snaps back to the player. The fly speed is a slider (1 - 100 blocks/s).
+//
+// How it works: the hook, the three signatures and the camera layout detection are the same
+// as in the F5 Camera Noclip mod (they come from SmoothPerspective 1.0.0-hf4). After the game's
+// own setupCamera() has run, the view matrix is a pure rotation (the world is drawn relative to
+// the camera). The mod keeps its own world position for the free camera, works out how far that
+// is from where the game put the camera, and adds that offset to the translation column of the
+// view matrix (and to the game's copy of it). Nothing else in the game is touched.
+//
+// Needs Signatures.hpp from the F5 Camera Noclip project (namespace f5nc) next to this file.
+
+#include "Signatures.hpp"
+
+#include <pl/Logger.hpp>
+#include <pl/Mod.hpp>
+#include <pl/ModMenu.hpp>
+#include <pl/memory/Hook.hpp>
+#include <pl/memory/Signature.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <link.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+constexpr const char *kModuleId = "freecam.detached";
+constexpr const char *kLibrary = "libminecraftpe.so";
+constexpr std::string_view kKeySpeed = "speed";
+constexpr float kMinSpeed = 1.0f;     // blocks per second
+constexpr float kMaxSpeed = 100.0f;
+constexpr float kDefaultSpeed = 10.0f;
+
+constexpr float kMaxStep = 0.1f;      // longest frame time that is used for movement (seconds)
+constexpr float kRestartGap = 2.0f;   // no camera call for this long = world was left, start over
+constexpr float kTeleportDistance = 64.0f;  // the game camera jumped this far = player teleported
+constexpr long long kPulseMs = 200;   // see isHeld()
+
+// One entry per key in the mod menu. Order matters: kToggle first.
+enum Slot : int { kToggle, kForward, kBack, kLeft, kRight, kUp, kDown, kSlotCount };
+constexpr std::string_view kSlotId[kSlotCount] = {"toggle", "forward", "back", "left", "right", "up", "down"};
+constexpr const char *kSlotLabel[kSlotCount] = {"Toggle Freecam", "Move Forward", "Move Back", "Move Left",
+                                                "Move Right",     "Move Up",      "Move Down"};
+
+// ---- state ----------------------------------------------------------------
+std::atomic_bool gRuntimeEnabled{false};  // mod enabled in LeviLauncher
+std::atomic_bool gMaster{true};           // module switch in the mod menu
+std::atomic_bool gFreecamOn{false};       // flipped by the toggle key, never saved
+std::atomic<float> gSpeed{kDefaultSpeed};
+std::atomic_int gKeyCode[kSlotCount];     // 0 = unbound
+std::atomic_bool gHeld[kSlotCount];
+std::atomic<long long> gPressedAtMs[kSlotCount];
+std::atomic_bool gSawRelease{false};
+
+std::string gModId;
+std::filesystem::path gConfigPath;
+std::mutex gConfigMutex;
+
+std::atomic_bool gGameLoaded{false};
+std::atomic_bool gInstalled{false};
+std::mutex gInstallMutex;
+thread_local bool gInsideDlopenResolve = false;
+
+using SetupCameraFn = void (*)(void *, void *, float);
+using MatrixTopFn = float *(*)(void *);
+using CameraDepsFn = void (*)(void *);
+using DlopenFn = void *(*)(const char *, int);
+
+SetupCameraFn gSetupCameraOriginal = nullptr;
+MatrixTopFn gMatrixTop = nullptr;
+CameraDepsFn gCameraDeps = nullptr;
+DlopenFn gDlopenOriginal = nullptr;
+
+pl::log::Logger &logger() { return pl::log::Logger::getOrCreate("Freecam"); }
+
+bool effectActive() {
+  return gRuntimeEnabled.load(std::memory_order_relaxed) && gMaster.load(std::memory_order_relaxed) &&
+         gFreecamOn.load(std::memory_order_relaxed);
+}
+
+long long nowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+int slotFor(std::string_view key) {
+  for (int i = 0; i < kSlotCount; ++i) {
+    if (key == kSlotId[i]) return i;
+  }
+  return -1;
+}
+
+void releaseAllKeys() {
+  for (int i = 0; i < kSlotCount; ++i) gHeld[i].store(false, std::memory_order_relaxed);
+}
+
+// Is a movement key down right now? If the mod menu never reports a key release (not seen so far,
+// but it cannot be tested here), a press only counts as a short pulse so the camera cannot get
+// stuck flying; key repeat then keeps refreshing it while the key is held.
+bool isHeld(int slot) {
+  if (!gHeld[slot].load(std::memory_order_relaxed)) return false;
+  if (gSawRelease.load(std::memory_order_relaxed)) return true;
+  return nowMs() - gPressedAtMs[slot].load(std::memory_order_relaxed) < kPulseMs;
+}
+
+// ---- config file ----------------------------------------------------------
+void saveConfig() {
+  std::lock_guard lock(gConfigMutex);
+  if (gConfigPath.empty()) return;
+  try {
+    nlohmann::json j;
+    j["master"] = gMaster.load();
+    j["speed"] = gSpeed.load();
+    for (int i = 0; i < kSlotCount; ++i) j["key_" + std::string(kSlotId[i])] = gKeyCode[i].load();
+    std::error_code ec;
+    std::filesystem::create_directories(gConfigPath.parent_path(), ec);
+    std::ofstream out(gConfigPath, std::ios::trunc);
+    out << j.dump(2);
+  } catch (...) {
+  }
+}
+
+void loadConfig() {
+  std::lock_guard lock(gConfigMutex);
+  if (gConfigPath.empty()) return;
+  try {
+    std::ifstream in(gConfigPath);
+    if (!in) return;
+    const auto j = nlohmann::json::parse(in);
+    if (j.contains("master") && j["master"].is_boolean()) gMaster = j["master"].get<bool>();
+    if (j.contains("speed") && j["speed"].is_number()) {
+      gSpeed = std::clamp(j["speed"].get<float>(), kMinSpeed, kMaxSpeed);
+    }
+    for (int i = 0; i < kSlotCount; ++i) {
+      const std::string name = "key_" + std::string(kSlotId[i]);
+      if (j.contains(name) && j[name].is_number_integer()) gKeyCode[i] = j[name].get<int>();
+    }
+  } catch (...) {
+  }
+}
+
+// ---- helpers --------------------------------------------------------------
+template <typename T>
+T *field(void *base, std::size_t byteOffset) {
+  return reinterpret_cast<T *>(static_cast<char *>(base) + byteOffset);
+}
+
+std::uintptr_t gBase = 0;  // load address of libminecraftpe.so
+
+std::uintptr_t rel(const void *p) {
+  const auto v = reinterpret_cast<std::uintptr_t>(p);
+  return (gBase && v >= gBase) ? v - gBase : v;
+}
+
+// ---- diagnostics ----------------------------------------------------------
+// Every line goes to the log and to a text file (diag.txt next to config.json, and a copy in
+// the Download folder when the app is allowed to write there), so it can be sent for analysis.
+std::atomic_int gDiagLines{0};
+
+void diag(const char *text) {
+  logger().error("DIAG: {}", std::string(text));
+  if (gDiagLines.fetch_add(1) > 400) return;
+  const auto append = [&](const std::string &path) {
+    if (FILE *file = std::fopen(path.c_str(), "a")) {
+      std::fputs(text, file);
+      std::fputc('\n', file);
+      std::fclose(file);
+    }
+  };
+  if (!gConfigPath.empty()) append((gConfigPath.parent_path() / "diag.txt").string());
+  append("/storage/emulated/0/Download/Freecam-diag.txt");
+}
+
+// ---- safe memory access ---------------------------------------------------
+bool safeRead(const void *address, void *out, std::size_t size) {
+  if (!address) return false;
+  struct iovec local{out, size};
+  struct iovec remote{const_cast<void *>(address), size};
+  const long got = syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL);
+  if (got == static_cast<long>(size)) return true;
+  if (got >= 0 || errno == EFAULT) return false;
+  if (errno != ENOSYS && errno != EPERM) return false;
+  const auto value = reinterpret_cast<std::uintptr_t>(address);  // syscall unavailable here
+  if (value < 0x10000 || (value & 0x3) != 0) return false;
+  std::memcpy(out, address, size);
+  return true;
+}
+
+int collectModule(struct dl_phdr_info *info, size_t, void *) {
+  if (!info->dlpi_name || !std::strstr(info->dlpi_name, kLibrary)) return 0;
+  gBase = info->dlpi_addr;
+  return 1;
+}
+
+// ---- layout detection -----------------------------------------------------
+// The camera object is laid out differently in different game builds: between 1.26.52 and
+// 1.26.66.1 the fields moved by 8 bytes. Instead of trusting a fixed number, the offsets are
+// read out of the game's own setupCamera code (same method as the F5 Camera Noclip mod).
+std::size_t gViewCopyOffset = 0;  // where setupCamera keeps its copy of the view matrix z (element 14)
+std::size_t gOwnerOffset = 0;
+std::size_t gPointAOffset = 0;    // camera world position (x, y, z floats)
+std::size_t gPointBOffset = 0;
+
+constexpr std::size_t kViewMatrixZ = 0x38;  // byte offset of element 14 inside a 4x4 float matrix
+
+bool detectLayout(std::uintptr_t setupCamera) {
+  const auto *code = reinterpret_cast<const std::uint32_t *>(setupCamera);
+  constexpr std::size_t kWords = 0x700 / 4;
+
+  std::size_t pairOffset = 0;   // from:  ldr s<n>, [x21, #0x38] ; str s<n>, [x19, #offset]
+  std::size_t ownerOffset = 0;  // from:  ldr x<n>, [x19, #0x1100 or 0x10f8]
+  for (std::size_t i = 0; i + 1 < kWords; ++i) {
+    const std::uint32_t w = code[i];
+    if (!pairOffset && (w & 0xFFC003E0u) == (0xBD400000u | (21u << 5)) &&
+        ((w >> 10) & 0xFFFu) == (0x38u / 4u)) {
+      const std::uint32_t n = code[i + 1];
+      if ((n & 0xFFC003E0u) == (0xBD000000u | (19u << 5)) && (n & 0x1Fu) == (w & 0x1Fu)) {
+        pairOffset = ((n >> 10) & 0xFFFu) * 4u;
+      }
+    }
+    if (!ownerOffset && (w & 0xFFC003E0u) == (0xF9400000u | (19u << 5))) {
+      const std::size_t imm = ((w >> 10) & 0xFFFu) * 8u;
+      if (imm == f5nc::off::OwnerBase || imm == f5nc::off::OwnerBase - 8) ownerOffset = imm;
+    }
+  }
+  if (!ownerOffset) return false;
+
+  const std::size_t shift = ownerOffset - f5nc::off::OwnerBase;  // 0 or -8 (wraps, still exact)
+  gOwnerOffset = ownerOffset;
+  gPointAOffset = f5nc::off::PointABase + shift;
+  gPointBOffset = f5nc::off::PointBBase + shift;
+  gViewCopyOffset = (pairOffset >= 0xE00 && pairOffset <= 0x1000) ? pairOffset
+                                                                   : f5nc::off::ViewCopyBase + shift;
+  char line[200];
+  std::snprintf(line, sizeof(line), "layout owner=%#zx pointA=%#zx pointB=%#zx viewCopy=%#zx (pair=%#zx)",
+                gOwnerOffset, gPointAOffset, gPointBOffset, gViewCopyOffset, pairOffset);
+  diag(line);
+  return gViewCopyOffset >= 0xE00 && gViewCopyOffset <= 0x1000 && (gViewCopyOffset & 3) == 0;
+}
+
+// ---- camera math ----------------------------------------------------------
+// The game's view matrix is column-major. Read as rows of the 3x3 part: row 0 (elements 0, 4, 8)
+// is the camera's right axis in world space, row 1 (1, 5, 9) is up, row 2 (2, 6, 10) points
+// backwards, so the camera looks along minus row 2. Elements 12..14 are the translation.
+
+// Moves `pos` by `distance` blocks along the requested direction. forward/strafe/vertical are
+// -1, 0 or 1. Forward follows the look direction including pitch, strafing is sideways, up and
+// down are along the world Y axis. Diagonals are normalised so they are not faster.
+void stepFreecam(const float *matrix, float forward, float strafe, float vertical, float distance, float *pos) {
+  const float v[3] = {
+      -matrix[2] * forward + matrix[0] * strafe,
+      -matrix[6] * forward + matrix[4] * strafe + vertical,
+      -matrix[10] * forward + matrix[8] * strafe,
+  };
+  const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  if (!(length > 1.0e-6f)) return;
+  const float scale = distance / std::max(length, 1.0f);
+  for (int i = 0; i < 3; ++i) pos[i] += v[i] * scale;
+}
+
+// Translation that makes the view act as if the camera had moved by `offset` (world space)
+// from where the matrix was built:  t = -R * offset.
+void viewTranslation(const float *matrix, const float *offset, float *out) {
+  for (int i = 0; i < 3; ++i) {
+    out[i] = -(matrix[i] * offset[0] + matrix[4 + i] * offset[1] + matrix[8 + i] * offset[2]);
+  }
+}
+
+// ---- detour ---------------------------------------------------------------
+// Only touched from the render thread.
+struct FreecamState {
+  bool active = false;
+  bool copyChecked = false;
+  bool copyIsFullMatrix = false;
+  float pos[3] = {0, 0, 0};      // where the free camera is (world space)
+  float lastCam[3] = {0, 0, 0};  // where the game put the camera on the previous call
+  std::chrono::steady_clock::time_point last{};
+};
+FreecamState gFc;
+
+std::atomic_int gCalls{0};
+std::atomic_int gReports{0};
+
+void setupCameraDetour(void *camera, void *context, float extra) {
+  if (gSetupCameraOriginal) gSetupCameraOriginal(camera, context, extra);
+  if (!camera || !context || !gMatrixTop || !gViewCopyOffset) return;
+
+  const int call = gCalls.fetch_add(1, std::memory_order_relaxed);
+  if (call == 0) diag("setupCamera hook is running");
+
+  if (!effectActive()) {
+    if (gFc.active) {
+      gFc.active = false;
+      diag("freecam off, the camera is back on the player");
+    }
+    return;
+  }
+
+  float *matrix = gMatrixTop(context);
+  if (!matrix) return;
+
+  float cam[3];
+  if (!safeRead(field<float>(camera, gPointAOffset), cam, sizeof(cam))) return;
+  if (!std::isfinite(cam[0]) || !std::isfinite(cam[1]) || !std::isfinite(cam[2])) return;
+
+  const auto now = std::chrono::steady_clock::now();
+  float dt = gFc.active ? std::chrono::duration<float>(now - gFc.last).count() : 0.0f;
+  gFc.last = now;
+
+  bool restart = !gFc.active;
+  if (gFc.active) {
+    const float jx = cam[0] - gFc.lastCam[0];
+    const float jy = cam[1] - gFc.lastCam[1];
+    const float jz = cam[2] - gFc.lastCam[2];
+    if (dt > kRestartGap || jx * jx + jy * jy + jz * jz > kTeleportDistance * kTeleportDistance) restart = true;
+  }
+  std::memcpy(gFc.lastCam, cam, sizeof(cam));
+  if (restart) {
+    std::memcpy(gFc.pos, cam, sizeof(cam));  // start from wherever the game camera is now
+    gFc.active = true;
+    dt = 0.0f;
+    char line[160];
+    std::snprintf(line, sizeof(line), "freecam on at %.2f %.2f %.2f speed %.1f", cam[0], cam[1], cam[2],
+                  gSpeed.load());
+    diag(line);
+  }
+
+  // The first time, check that the game's copy at viewCopy-0x38 really is the whole view matrix.
+  float *copy = field<float>(camera, gViewCopyOffset - kViewMatrixZ);
+  if (!gFc.copyChecked) {
+    gFc.copyChecked = true;
+    float stored[12];
+    gFc.copyIsFullMatrix = safeRead(copy, stored, sizeof(stored));
+    for (int i = 0; gFc.copyIsFullMatrix && i < 12; ++i) {
+      if (!(std::fabs(stored[i] - matrix[i]) < 1.0e-3f)) gFc.copyIsFullMatrix = false;
+    }
+    char line[120];
+    std::snprintf(line, sizeof(line), "view matrix copy at %#zx matches the matrix: %d",
+                  gViewCopyOffset - kViewMatrixZ, gFc.copyIsFullMatrix ? 1 : 0);
+    diag(line);
+  }
+
+  // Movement (uses the rotation only, so it does not matter that the translation is still 0).
+  if (dt > 0.0f) {
+    const float step = gSpeed.load(std::memory_order_relaxed) * std::min(dt, kMaxStep);
+    const float forward = (isHeld(kForward) ? 1.0f : 0.0f) - (isHeld(kBack) ? 1.0f : 0.0f);
+    const float strafe = (isHeld(kRight) ? 1.0f : 0.0f) - (isHeld(kLeft) ? 1.0f : 0.0f);
+    const float vertical = (isHeld(kUp) ? 1.0f : 0.0f) - (isHeld(kDown) ? 1.0f : 0.0f);
+    stepFreecam(matrix, forward, strafe, vertical, step, gFc.pos);
+  }
+
+  const float offset[3] = {gFc.pos[0] - cam[0], gFc.pos[1] - cam[1], gFc.pos[2] - cam[2]};
+  float t[3];
+  viewTranslation(matrix, offset, t);
+  if (!std::isfinite(t[0]) || !std::isfinite(t[1]) || !std::isfinite(t[2])) return;
+
+  matrix[12] += t[0];
+  matrix[13] += t[1];
+  matrix[14] += t[2];
+  if (gFc.copyIsFullMatrix) {
+    copy[12] += t[0];
+    copy[13] += t[1];
+  }
+  *field<float>(camera, gViewCopyOffset) += t[2];
+  if (gCameraDeps) gCameraDeps(context);
+
+  if (call % 300 == 0 && gReports.fetch_add(1) < 12) {
+    char line[220];
+    std::snprintf(line, sizeof(line), "FC cam=%.2f,%.2f,%.2f pos=%.2f,%.2f,%.2f offset=%.2f,%.2f,%.2f speed=%.1f",
+                  cam[0], cam[1], cam[2], gFc.pos[0], gFc.pos[1], gFc.pos[2], offset[0], offset[1], offset[2],
+                  gSpeed.load());
+    diag(line);
+  }
+}
+
+// ---- mod menu callbacks ---------------------------------------------------
+void onModuleToggle(std::string_view, bool enabled) {
+  gMaster = enabled;
+  if (!enabled) {
+    gFreecamOn = false;
+    releaseAllKeys();
+  }
+  saveConfig();
+}
+
+void onModuleKeybind(std::string_view, std::string_view key, bool isDown) {
+  const int slot = slotFor(key);
+  if (slot < 0) return;
+
+  static std::atomic_int logged{0};
+  if (logged.fetch_add(1) < 20) {
+    char line[100];
+    std::snprintf(line, sizeof(line), "key event: %s %s", std::string(key).c_str(), isDown ? "down" : "up");
+    diag(line);
+  }
+
+  if (!isDown) gSawRelease.store(true, std::memory_order_relaxed);
+  if (slot == kToggle) {
+    if (isDown) {
+      const bool next = !gFreecamOn.load();
+      gFreecamOn = next;
+      if (!next) releaseAllKeys();
+    }
+    return;
+  }
+  if (isDown) gPressedAtMs[slot].store(nowMs(), std::memory_order_relaxed);
+  gHeld[slot].store(isDown, std::memory_order_relaxed);
+}
+
+void onModuleConfigChanged(std::string_view, std::string_view key, std::string_view value) {
+  const std::string text(value);
+  char *end = nullptr;
+  if (key == kKeySpeed) {
+    const float parsed = std::strtof(text.c_str(), &end);
+    if (end == text.c_str() || !std::isfinite(parsed)) return;
+    gSpeed = std::clamp(parsed, kMinSpeed, kMaxSpeed);
+  } else {
+    const int slot = slotFor(key);
+    if (slot < 0) return;
+    const long parsed = std::strtol(text.c_str(), &end, 10);
+    if (end == text.c_str()) return;
+    gKeyCode[slot] = static_cast<int>(parsed);
+  }
+  saveConfig();
+}
+
+bool registerMenu() {
+  pl::modmenu::ModuleBuilder builder(kModuleId, "Freecam");
+  builder.description("Detached camera like the Java Edition freecam. The toggle key leaves the camera in place "
+                      "and the movement keys fly it around at the speed set below. Press the toggle key again to "
+                      "return to the player. Bind all keys here first.")
+      .modId(gModId)
+      .defaultEnabled(gMaster.load())
+      .onToggle(onModuleToggle)
+      .onConfigChanged(onModuleConfigChanged)
+      .onKeybind(onModuleKeybind);
+
+  for (int i = 0; i < kSlotCount; ++i) {
+    builder.config(std::string(kSlotId[i]), kSlotLabel[i], pl::modmenu::ConfigType::Keybind,
+                   std::to_string(gKeyCode[i].load()), "", "", "");
+  }
+  builder.config(std::string(kKeySpeed), "Fly Speed (blocks/sec)", pl::modmenu::ConfigType::SliderFloat,
+                 std::to_string(gSpeed.load()), std::to_string(kMinSpeed), std::to_string(kMaxSpeed), "");
+
+  if (!builder.registerModule()) {
+    logger().error("mod menu registration failed");
+    return false;
+  }
+  return true;
+}
+
+// ---- hook installation ----------------------------------------------------
+bool install() {
+  std::lock_guard lock(gInstallMutex);
+  if (gInstalled.load(std::memory_order_acquire)) return true;
+
+  struct Guard {
+    bool previous;
+    Guard() : previous(gInsideDlopenResolve) { gInsideDlopenResolve = true; }
+    ~Guard() { gInsideDlopenResolve = previous; }
+  } guard;
+
+  std::vector<std::string> patterns{std::string(f5nc::sig::SetupCamera), std::string(f5nc::sig::MatrixTop),
+                                    std::string(f5nc::sig::CameraDeps)};
+  const auto resolved = pl::memory::resolveSignatures(patterns, kLibrary);
+  const auto find = [&](std::string_view pattern) -> std::uintptr_t {
+    const auto it = resolved.find(std::string(pattern));
+    return it != resolved.end() ? it->second : 0;
+  };
+
+  gBase = 0;
+  dl_iterate_phdr(collectModule, nullptr);
+
+  const std::uintptr_t setupCamera = find(f5nc::sig::SetupCamera);
+  const std::uintptr_t matrixTop = find(f5nc::sig::MatrixTop);
+  const std::uintptr_t cameraDeps = find(f5nc::sig::CameraDeps);
+  {
+    char line[160];
+    std::snprintf(line, sizeof(line), "signatures setupCamera=%d matrixTop=%d cameraDeps=%d base=%#zx",
+                  setupCamera ? 1 : 0, matrixTop ? 1 : 0, cameraDeps ? 1 : 0, rel(reinterpret_cast<void *>(gBase)));
+    diag(line);
+  }
+
+  // Without setupCamera and the matrix accessor nothing can be done, so hook nothing.
+  if (!setupCamera || !matrixTop) {
+    logger().error("camera signatures not found for this game version; the camera is left untouched");
+    registerMenu();
+    return false;
+  }
+  if (!cameraDeps) logger().error("cameraDeps signature not found; continuing without it");
+
+  if (!detectLayout(setupCamera)) {
+    logger().error("camera layout not recognised for this game version; the camera is left untouched");
+    registerMenu();
+    return false;
+  }
+
+  gMatrixTop = reinterpret_cast<MatrixTopFn>(matrixTop);
+  gCameraDeps = reinterpret_cast<CameraDepsFn>(cameraDeps);
+
+  if (pl::memory::hook(reinterpret_cast<void *>(setupCamera), reinterpret_cast<void *>(setupCameraDetour),
+                       reinterpret_cast<void **>(&gSetupCameraOriginal)) != 0) {
+    logger().error("failed to hook setupCamera");
+    registerMenu();
+    return false;
+  }
+
+  diag("setupCamera hook installed");
+  registerMenu();
+  gInstalled.store(true, std::memory_order_release);
+  return true;
+}
+
+// Minecraft's library is usually not loaded yet when LeviLauncher loads the mod,
+// so (like BedrockTools) we watch dlopen and install once libminecraftpe.so appears.
+void *dlopenDetour(const char *filename, int flags) {
+  void *handle = gDlopenOriginal ? gDlopenOriginal(filename, flags) : nullptr;
+  if (handle && filename && std::strstr(filename, kLibrary) && !gInsideDlopenResolve) {
+    gGameLoaded.store(true, std::memory_order_release);
+    if (gRuntimeEnabled.load(std::memory_order_acquire)) install();
+  }
+  return handle;
+}
+
+bool launcherContext() {
+  const int fd = open("/proc/self/cmdline", O_RDONLY);
+  if (fd < 0) return false;
+  char command[256]{};
+  const auto size = read(fd, command, sizeof(command) - 1);
+  close(fd);
+  if (size <= 0) return false;
+  return std::strcmp(command, "org.levimc.launcher") == 0 ||
+         std::strcmp(command, "org.levimc.launcher:minecraft") == 0 ||
+         std::strcmp(command, "com.mojang.minecraftpe") == 0;
+}
+
+bool gameAlreadyLoaded() {
+  void *handle = dlopen(kLibrary, RTLD_NOW | RTLD_NOLOAD);
+  if (!handle) return false;
+  dlclose(handle);
+  return true;
+}
+
+}  // namespace
+
+class FreecamMod {
+public:
+  static FreecamMod &instance() {
+    static FreecamMod mod;
+    return mod;
+  }
+
+  bool load(pl::mod::ModContext &context) {
+    gModId = context.id();
+    gConfigPath = context.configDir() / "config.json";
+    loadConfig();
+    if (!launcherContext()) return true;
+
+    if (gameAlreadyLoaded()) {
+      gGameLoaded.store(true, std::memory_order_release);
+      return true;
+    }
+
+    void *libdl = dlopen("libdl.so", RTLD_NOW);
+    if (!libdl) return true;
+    void *symbol = dlsym(libdl, "dlopen");
+    if (symbol) {
+      pl::memory::hook(symbol, reinterpret_cast<void *>(dlopenDetour), reinterpret_cast<void **>(&gDlopenOriginal));
+    }
+    dlclose(libdl);
+    return true;
+  }
+
+  bool enable(pl::mod::ModContext &) {
+    gRuntimeEnabled.store(true, std::memory_order_release);
+    if (!launcherContext()) return true;
+    if (gGameLoaded.load(std::memory_order_acquire) || gameAlreadyLoaded()) install();
+    return true;
+  }
+
+  bool disable(pl::mod::ModContext &) {
+    // The hook stays in place but passes straight through while gRuntimeEnabled is false.
+    gRuntimeEnabled.store(false, std::memory_order_release);
+    gFreecamOn.store(false, std::memory_order_release);
+    releaseAllKeys();
+    saveConfig();
+    return true;
+  }
+
+  bool unload(pl::mod::ModContext &) {
+    gRuntimeEnabled.store(false, std::memory_order_release);
+    gFreecamOn.store(false, std::memory_order_release);
+    releaseAllKeys();
+    saveConfig();
+    return true;
+  }
+};
+
+PL_REGISTER_MOD(FreecamMod, FreecamMod::instance())
