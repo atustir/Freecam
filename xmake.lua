@@ -1,10 +1,9 @@
 -- Freecam: LeviLauncher native mod (Android arm64).
+-- Works with the files in src/ and scripts/ (as in the zip) or with everything in the repo root
+-- (flat upload from a phone). The build stops with an error if main.cpp cannot be found.
+--
 -- Build: xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c && xmake -y
 -- Output: build/android/arm64-v8a/release/libFreecam.so and Freecam.levipack
---
--- The package recipe for "preloader" (it provides the pl/*.hpp headers) follows the one used by
--- BedrockTools. If your F5 Camera Noclip project has a working xmake.lua, its preloader / nlohmann_json
--- lines are the ones to trust: copy them over these.
 
 add_rules("mode.debug", "mode.release")
 set_policy("package.requires_lock", true)
@@ -23,12 +22,21 @@ package_end()
 add_requires("preloader")
 add_requires("nlohmann_json v3.11.3")
 
+-- Where is the source? src/main.cpp (zip layout) or main.cpp (flat upload).
+local mainfile = "src/main.cpp"
+local sourcedir = "src"
+if not os.isfile(path.join(os.scriptdir(), mainfile)) then
+    mainfile = "main.cpp"
+    sourcedir = "."
+end
+assert(os.isfile(path.join(os.scriptdir(), mainfile)), "main.cpp not found: put it in src/ or in the repo root")
+
 target("Freecam")
     set_kind("shared")
     set_languages("c++20")
     set_strip("all")
-    add_files("src/*.cpp")
-    add_includedirs("src")
+    add_files(mainfile)
+    add_includedirs(sourcedir)
     add_packages("preloader", "nlohmann_json")
 
     if is_plat("android") then
@@ -42,6 +50,11 @@ target("Freecam")
             return
         end
         import("lib.detect.find_tool")
+        local script = path.join(os.projectdir(), "scripts", "package_levipack.py")
+        if not os.isfile(script) then
+            script = path.join(os.projectdir(), "package_levipack.py")
+        end
+        assert(os.isfile(script), "package_levipack.py not found: put it in scripts/ or in the repo root")
         local python = find_tool("python3") or find_tool("python")
         local args = {}
         if not python then
@@ -49,7 +62,7 @@ target("Freecam")
             args = {"-3"}
         end
         assert(python, "Python 3 is required to package the .levipack")
-        table.insert(args, path.join(os.projectdir(), "scripts", "package_levipack.py"))
+        table.insert(args, script)
         table.insert(args, "--library")
         table.insert(args, target:targetfile())
         table.insert(args, "--output")
