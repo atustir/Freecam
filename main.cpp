@@ -61,11 +61,13 @@ constexpr float kTeleportDistance = 64.0f;  // the game camera jumped this far =
 constexpr long long kPulseMs = 200;   // see isHeld()
 
 // One entry per key in the mod menu. Order matters: kToggle first.
-enum Slot : int { kToggle, kForward, kBack, kLeft, kRight, kUp, kDown, kInside, kSlotCount };
-constexpr std::string_view kSlotId[kSlotCount] = {"toggle", "forward", "back", "left", "right", "up", "down", "inside"};
+enum Slot : int { kToggle, kForward, kBack, kLeft, kRight, kUp, kDown, kInside, kProbe, kSlotCount };
+constexpr std::string_view kSlotId[kSlotCount] = {"toggle", "forward", "back", "left", "right", "up", "down", "inside",
+                                                  "probe"};
 constexpr const char *kSlotLabel[kSlotCount] = {"Toggle Freecam", "Move Forward", "Move Back", "Move Left",
                                                 "Move Right",     "Move Up",      "Move Down",
-                                                "Inside-Block View (experimental)"};
+                                                "Inside-Block View (experimental)",
+                                                "Probe Player Rotation (debug)"};
 
 // ---- state ----------------------------------------------------------------
 std::atomic_bool gRuntimeEnabled{false};  // mod enabled in LeviLauncher
@@ -211,10 +213,30 @@ bool safeRead(const void *address, void *out, std::size_t size) {
   return true;
 }
 
+std::uintptr_t gCodeLow = 0, gCodeHigh = 0;  // executable part of libminecraftpe.so
+std::uintptr_t gModLow = 0, gModHigh = 0;    // the whole library
+
 int collectModule(struct dl_phdr_info *info, size_t, void *) {
   if (!info->dlpi_name || !std::strstr(info->dlpi_name, kLibrary)) return 0;
   gBase = info->dlpi_addr;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+    if (ph.p_type != PT_LOAD) continue;
+    const std::uintptr_t lo = info->dlpi_addr + ph.p_vaddr;
+    const std::uintptr_t hi = lo + ph.p_memsz;
+    if (!gModLow || lo < gModLow) gModLow = lo;
+    if (hi > gModHigh) gModHigh = hi;
+    if (ph.p_flags & PF_X) {
+      if (!gCodeLow || lo < gCodeLow) gCodeLow = lo;
+      if (hi > gCodeHigh) gCodeHigh = hi;
+    }
+  }
   return 1;
+}
+
+bool inGameCode(const void *address) {
+  const auto value = reinterpret_cast<std::uintptr_t>(address);
+  return gCodeLow && value >= gCodeLow && value < gCodeHigh;
 }
 
 // ---- layout detection -----------------------------------------------------
@@ -447,6 +469,173 @@ bool installGlHooks() {
   return any;
 }
 
+// ---- debug probe: where does the game keep the player's look rotation? ------
+// Keeping the player's head still while the camera looks around needs the place where the game
+// stores the player's yaw/pitch, and that is not known for 1.26.66.1. This probe finds it. When
+// the Probe key is pressed it records, 32 times over about ten seconds: the first 0x1800 bytes of
+// the local player object, the first 0x80 bytes of every object those bytes point to, and the
+// rotation part of the view matrix. The numbers that follow the view rotation while you look
+// around are the rotation. Everything goes to Freecam-probe.bin and is analysed offline.
+// The probe only READS memory (safeRead cannot crash) and never writes to the game.
+//
+// File format (little endian), one record per sample:
+//   u32 'FPB1' (0x31425046), u32 sample, u32 call, f32 matrix[12] (first 12 floats of the view matrix),
+//   u64 playerPtr, u64 playerRegistry (player+0x10), u32 playerId (player+0x18), u32 blockCount,
+//   blockCount x { u32 sourceOffset (0xFFFFFFFF = the player object itself), u32 length, u64 pointer, bytes }
+constexpr std::size_t kClientInstancePlayerSlot = 0x130;  // ClientInstance::getLocalPlayer in 1.26.66.1
+constexpr std::size_t kProbePlayerBytes = 0x1800;
+constexpr std::size_t kProbePointerBytes = 0x80;
+constexpr std::size_t kProbeMaxPointers = 160;
+constexpr int kProbeEvery = 15;    // setupCamera calls between two samples (about 4 per second)
+constexpr int kProbeSamples = 32;
+
+std::atomic_bool gProbeArmed{false};
+std::atomic_bool gProbeRestart{false};
+std::string gProbePath = "/storage/emulated/0/Download/Freecam-probe.bin";
+
+struct ProbeState {
+  bool running = false;
+  int startCall = 0;
+  int sample = 0;
+  int failures = 0;
+};
+ProbeState gProbeState;  // render thread only
+
+// safeRead falls back to a plain copy if the syscall is blocked, which would crash on a bad pointer.
+// The probe follows pointers it knows nothing about, so it only runs if the syscall reports EFAULT
+// for an address that cannot be read.
+bool probeSyscallWorks() {
+  char sink[8];
+  struct iovec local{sink, sizeof(sink)};
+  struct iovec remote{reinterpret_cast<void *>(0x1000), sizeof(sink)};
+  const long got = syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL);
+  return got < 0 && errno == EFAULT;
+}
+
+void probeAppend(std::vector<std::uint8_t> &out, const void *data, std::size_t size) {
+  const auto *bytes = static_cast<const std::uint8_t *>(data);
+  out.insert(out.end(), bytes, bytes + size);
+}
+
+template <typename T>
+void probeAppendValue(std::vector<std::uint8_t> &out, T value) {
+  probeAppend(out, &value, sizeof(T));
+}
+
+void probeAppendBlock(std::vector<std::uint8_t> &out, std::uint32_t source, std::uint64_t pointer,
+                      const std::uint8_t *data, std::uint32_t length) {
+  probeAppendValue<std::uint32_t>(out, source);
+  probeAppendValue<std::uint32_t>(out, length);
+  probeAppendValue<std::uint64_t>(out, pointer);
+  probeAppend(out, data, length);
+}
+
+// Reads in 0x100-byte pieces; a piece that cannot be read stays zero.
+void probeReadChunked(const void *address, std::uint8_t *out, std::size_t size) {
+  std::memset(out, 0, size);
+  for (std::size_t at = 0; at < size; at += 0x100) {
+    safeRead(static_cast<const std::uint8_t *>(address) + at, out + at, std::min<std::size_t>(0x100, size - at));
+  }
+}
+
+void probeStep(void *camera, void *context, int call) {
+  ProbeState &state = gProbeState;
+  if (gProbeRestart.exchange(false)) {
+    state = ProbeState{};
+    if (!probeSyscallWorks()) {
+      diag("probe cancelled: reading unknown pointers is not safe here (process_vm_readv is blocked)");
+      gProbeArmed = false;
+      return;
+    }
+    state.running = true;
+    state.startCall = call;
+    if (FILE *file = std::fopen(gProbePath.c_str(), "wb")) std::fclose(file);
+    diag("probe started: turn the view slowly in every direction (left, right, up, down) for about 10 seconds");
+  }
+  if (!state.running) {
+    gProbeArmed = false;
+    return;
+  }
+  if ((call - state.startCall) % kProbeEvery != 0) return;
+
+  // Find the local player the same way the game does: ClientInstance vtable slot 0x130.
+  float *matrix = gMatrixTop ? gMatrixTop(context) : nullptr;
+  void *owner = nullptr;
+  void **vtable = nullptr;
+  void *playerFn = nullptr;
+  void *player = nullptr;
+  const bool found = matrix && safeRead(field<void *>(camera, gOwnerOffset), &owner, sizeof(owner)) && owner &&
+                     safeRead(owner, &vtable, sizeof(vtable)) && vtable &&
+                     safeRead(field<void *>(vtable, kClientInstancePlayerSlot), &playerFn, sizeof(playerFn)) &&
+                     inGameCode(playerFn);
+  if (found) player = reinterpret_cast<void *(*)(void *)>(playerFn)(owner);
+  if (!player) {
+    if (++state.failures > 8) {
+      diag("probe cancelled: the local player could not be found (are you inside a world?)");
+      state.running = false;
+      gProbeArmed = false;
+    }
+    return;
+  }
+
+  std::vector<std::uint8_t> player_bytes(kProbePlayerBytes);
+  probeReadChunked(player, player_bytes.data(), kProbePlayerBytes);
+  std::uint64_t registry = 0;
+  std::uint32_t id = 0;
+  std::memcpy(&registry, player_bytes.data() + 0x10, sizeof(registry));
+  std::memcpy(&id, player_bytes.data() + 0x18, sizeof(id));
+
+  std::vector<std::uint8_t> record;
+  probeAppendValue<std::uint32_t>(record, 0x31425046u);
+  probeAppendValue<std::uint32_t>(record, static_cast<std::uint32_t>(state.sample));
+  probeAppendValue<std::uint32_t>(record, static_cast<std::uint32_t>(call));
+  probeAppend(record, matrix, 12 * sizeof(float));
+  probeAppendValue<std::uint64_t>(record, reinterpret_cast<std::uintptr_t>(player));
+  probeAppendValue<std::uint64_t>(record, registry);
+  probeAppendValue<std::uint32_t>(record, id);
+  const std::size_t countAt = record.size();
+  probeAppendValue<std::uint32_t>(record, 0);  // block count, filled in below
+
+  std::uint32_t blocks = 0;
+  probeAppendBlock(record, 0xFFFFFFFFu, reinterpret_cast<std::uintptr_t>(player), player_bytes.data(),
+                   static_cast<std::uint32_t>(kProbePlayerBytes));
+  ++blocks;
+
+  std::vector<std::uint64_t> seen;
+  for (std::size_t offset = 0; offset + 8 <= kProbePlayerBytes && seen.size() < kProbeMaxPointers; offset += 8) {
+    std::uint64_t value = 0;
+    std::memcpy(&value, player_bytes.data() + offset, sizeof(value));
+    if (value < 0x10000 || (value & 7) != 0) continue;
+    if (value >= gModLow && value < gModHigh) continue;  // vtables and other game data
+    if (std::find(seen.begin(), seen.end(), value) != seen.end()) continue;
+    std::uint8_t target[kProbePointerBytes];
+    if (!safeRead(reinterpret_cast<const void *>(static_cast<std::uintptr_t>(value)), target, sizeof(target))) continue;
+    seen.push_back(value);
+    probeAppendBlock(record, static_cast<std::uint32_t>(offset), value, target, static_cast<std::uint32_t>(sizeof(target)));
+    ++blocks;
+  }
+  std::memcpy(record.data() + countAt, &blocks, sizeof(blocks));
+
+  if (FILE *file = std::fopen(gProbePath.c_str(), "ab")) {
+    std::fwrite(record.data(), 1, record.size(), file);
+    std::fclose(file);
+  }
+  if (state.sample == 0) {
+    char line[200];
+    std::snprintf(line, sizeof(line), "probe sample 0: player=%#llx registry=%#llx id=%u blocks=%u bytes=%zu",
+                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(player)),
+                  static_cast<unsigned long long>(registry), id, blocks, record.size());
+    diag(line);
+  }
+  if (++state.sample >= kProbeSamples) {
+    char line[200];
+    std::snprintf(line, sizeof(line), "probe finished: %d samples written to %s", state.sample, gProbePath.c_str());
+    diag(line);
+    state.running = false;
+    gProbeArmed = false;
+  }
+}
+
 // ---- detour ---------------------------------------------------------------
 // Only touched from the render thread.
 struct FreecamState {
@@ -468,6 +657,7 @@ void setupCameraDetour(void *camera, void *context, float extra) {
 
   const int call = gCalls.fetch_add(1, std::memory_order_relaxed);
   if (call == 0) diag("setupCamera hook is running");
+  if (gProbeArmed.load(std::memory_order_relaxed)) probeStep(camera, context, call);
 
   if (!effectActive()) {
     if (gFc.active) {
@@ -584,6 +774,13 @@ void onModuleKeybind(std::string_view, std::string_view key, bool isDown) {
     }
     return;
   }
+  if (slot == kProbe) {
+    if (isDown) {
+      gProbeRestart = true;
+      gProbeArmed = true;
+    }
+    return;
+  }
   if (slot == kInside) {
     if (isDown) {
       const bool next = !gInsideView.load();
@@ -662,6 +859,7 @@ bool install() {
   };
 
   gBase = 0;
+  gCodeLow = gCodeHigh = gModLow = gModHigh = 0;
   dl_iterate_phdr(collectModule, nullptr);
 
   const std::uintptr_t setupCamera = find(f5nc::sig::SetupCamera);
