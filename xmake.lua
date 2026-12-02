@@ -22,6 +22,9 @@ package_end()
 
 add_requires("preloader")
 add_requires("nlohmann_json v3.11.3")
+-- pl/Logger.hpp includes <fmt/format.h>. glm and entt are listed because the BedrockTools build
+-- (same preloader) has them and other pl headers may pull them in; they are header-only and harmless.
+add_requires("fmt", "glm", "entt")
 
 target("Freecam")
     set_kind("shared")
@@ -31,7 +34,7 @@ target("Freecam")
     add_files("*.cpp")
     add_includedirs("src")
     add_includedirs(".")
-    add_packages("preloader", "nlohmann_json")
+    add_packages("preloader", "nlohmann_json", "fmt", "glm", "entt")
 
     if is_plat("android") then
         add_cxflags("-fPIC", "-fno-rtti", {force = true})
