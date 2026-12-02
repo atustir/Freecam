@@ -39,6 +39,6 @@ constexpr bool isPlaceholder(std::string_view pattern) { return pattern.substr(0
 
 static_assert(!detail::isPlaceholder(sig::SetupCamera) && !detail::isPlaceholder(sig::MatrixTop) &&
                   !detail::isPlaceholder(sig::CameraDeps),
-              "src/Signatures.hpp still has the PASTE_ placeholders: copy Signatures.hpp from the Noclip-cam repo over it.");
+              "Signatures.hpp still has the PASTE_ placeholders: copy Signatures.hpp from the Noclip-cam repo over it.");
 
 }  // namespace f5nc
