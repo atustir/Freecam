@@ -11,7 +11,7 @@
 // is from where the game put the camera, and adds that offset to the translation column of the
 // view matrix (and to the game's copy of it). Nothing else in the game is touched.
 //
-// Needs Signatures.hpp from the F5 Camera Noclip project (namespace f5nc) next to this file.
+// Signatures.hpp (namespace f5nc) sits next to this file; it holds the byte patterns and offsets.
 
 #include "Signatures.hpp"
 
@@ -61,10 +61,11 @@ constexpr float kTeleportDistance = 64.0f;  // the game camera jumped this far =
 constexpr long long kPulseMs = 200;   // see isHeld()
 
 // One entry per key in the mod menu. Order matters: kToggle first.
-enum Slot : int { kToggle, kForward, kBack, kLeft, kRight, kUp, kDown, kSlotCount };
-constexpr std::string_view kSlotId[kSlotCount] = {"toggle", "forward", "back", "left", "right", "up", "down"};
+enum Slot : int { kToggle, kForward, kBack, kLeft, kRight, kUp, kDown, kInside, kSlotCount };
+constexpr std::string_view kSlotId[kSlotCount] = {"toggle", "forward", "back", "left", "right", "up", "down", "inside"};
 constexpr const char *kSlotLabel[kSlotCount] = {"Toggle Freecam", "Move Forward", "Move Back", "Move Left",
-                                                "Move Right",     "Move Up",      "Move Down"};
+                                                "Move Right",     "Move Up",      "Move Down",
+                                                "Inside-Block View (experimental)"};
 
 // ---- state ----------------------------------------------------------------
 std::atomic_bool gRuntimeEnabled{false};  // mod enabled in LeviLauncher
@@ -290,6 +291,162 @@ void viewTranslation(const float *matrix, const float *offset, float *out) {
   }
 }
 
+// ---- experimental: draw faces from inside blocks ----------------------------
+// Why the screen goes black inside a block: the game only draws the outward side of each block face
+// (back-face culling), and from inside a block every face points away from the camera. With culling
+// switched off those faces are drawn from behind. The mod does that by wrapping glEnable/glDisable of
+// the OpenGL ES library, and only while the freecam AND the "Inside-Block View" key are both on.
+//
+// What this cannot do: faces between two solid blocks are never built by the game, so deep inside
+// solid rock there may still be nothing to see, and the game may skip whole chunks it thinks are not
+// visible. It is a best effort and it is untested on a real device; the diag file says what happened.
+// If the game uses Vulkan instead of OpenGL ES the key does nothing (the diag file says so).
+constexpr unsigned kGlCullFace = 0x0B44;  // GL_CULL_FACE
+using GlCapFn = void (*)(unsigned);
+using GlIsEnabledFn = unsigned char (*)(unsigned);
+
+std::atomic_bool gInsideView{false};  // flipped by the Inside-Block View key, never saved
+std::atomic_bool gGlTried{false};
+std::atomic_bool gGlReady{false};     // the OpenGL hooks are in place
+GlIsEnabledFn gGlIsEnabled = nullptr;
+std::atomic_int gGlSyncs{0};
+
+// OpenGL state belongs to a context, and a context belongs to a thread, so what the game asked for
+// is remembered per thread.
+thread_local bool tKnown = false;      // do we know whether the game wants culling on this thread?
+thread_local bool tWantsCull = true;   // what the game last asked for
+thread_local bool tForcedOff = false;  // we have switched culling off on this thread
+
+bool noCullWanted() {
+  return gGlReady.load(std::memory_order_relaxed) && gInsideView.load(std::memory_order_relaxed) && effectActive();
+}
+
+template <int N>
+struct GlCull {
+  static inline GlCapFn enableOrig = nullptr;
+  static inline GlCapFn disableOrig = nullptr;
+
+  // Brings the real cull-face state in line with what is wanted. Runs inside every glEnable /
+  // glDisable call, i.e. on the thread that owns the GL context, so calling GL here is safe.
+  static void sync() {
+    const bool wantOff = noCullWanted();
+    if (wantOff == tForcedOff) return;
+    if (wantOff) {
+      if (!tKnown && gGlIsEnabled) {
+        tWantsCull = gGlIsEnabled(kGlCullFace) != 0;
+        tKnown = true;
+      }
+      if (disableOrig) disableOrig(kGlCullFace);
+      tForcedOff = true;
+    } else {
+      if (tWantsCull && enableOrig) enableOrig(kGlCullFace);
+      tForcedOff = false;
+    }
+    if (gGlSyncs.fetch_add(1) < 6) {
+      char line[100];
+      std::snprintf(line, sizeof(line), "cull face is now %s (game wants it %s)", wantOff ? "OFF" : "back to game",
+                    tWantsCull ? "on" : "off");
+      diag(line);
+    }
+  }
+
+  static void enableDetour(unsigned cap) {
+    if (cap == kGlCullFace) {
+      tWantsCull = true;
+      tKnown = true;
+      if (noCullWanted()) {  // swallow the request, culling stays off
+        if (!tForcedOff) sync();
+        return;
+      }
+    }
+    if (enableOrig) enableOrig(cap);
+    sync();
+  }
+
+  static void disableDetour(unsigned cap) {
+    if (cap == kGlCullFace) {
+      tWantsCull = false;
+      tKnown = true;
+    }
+    if (disableOrig) disableOrig(cap);
+    sync();
+  }
+};
+
+struct GraphicsScan {
+  bool gles = false, egl = false, vulkan = false;
+};
+
+int scanGraphics(struct dl_phdr_info *info, size_t, void *data) {
+  auto *scan = static_cast<GraphicsScan *>(data);
+  if (!info->dlpi_name) return 0;
+  if (std::strstr(info->dlpi_name, "libGLESv")) scan->gles = true;
+  if (std::strstr(info->dlpi_name, "libEGL")) scan->egl = true;
+  if (std::strstr(info->dlpi_name, "libvulkan")) scan->vulkan = true;
+  return 0;
+}
+
+template <int N>
+bool hookGlPair(void *enable, void *disable) {
+  const int a = pl::memory::hook(enable, reinterpret_cast<void *>(&GlCull<N>::enableDetour),
+                                 reinterpret_cast<void **>(&GlCull<N>::enableOrig));
+  const int b = pl::memory::hook(disable, reinterpret_cast<void *>(&GlCull<N>::disableDetour),
+                                 reinterpret_cast<void **>(&GlCull<N>::disableOrig));
+  char line[100];
+  std::snprintf(line, sizeof(line), "GL hook set %d: glEnable=%d glDisable=%d (0 = ok)", N, a, b);
+  diag(line);
+  return a == 0 && b == 0;
+}
+
+// Installed the first time the key is pressed, never at startup, so nothing changes for people who
+// do not use it. Returns false if the game does not use OpenGL ES or the hooks could not be placed.
+bool installGlHooks() {
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
+  if (gGlTried.load()) return gGlReady.load();
+  gGlTried.store(true);
+
+  GraphicsScan scan;
+  dl_iterate_phdr(scanGraphics, &scan);
+  char line[160];
+  std::snprintf(line, sizeof(line), "graphics libraries loaded: OpenGL ES=%d EGL=%d Vulkan=%d", scan.gles, scan.egl,
+                scan.vulkan);
+  diag(line);
+  if (!scan.gles) {
+    diag("OpenGL ES is not loaded, so the game is probably on Vulkan: inside-block view is not available");
+    return false;
+  }
+
+  void *gles = dlopen("libGLESv3.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!gles) gles = dlopen("libGLESv2.so", RTLD_NOW | RTLD_NOLOAD);
+  void *egl = dlopen("libEGL.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!gles) {
+    diag("could not open the OpenGL ES library");
+    return false;
+  }
+  using EglGetProcFn = void *(*)(const char *);
+  const auto eglGet = egl ? reinterpret_cast<EglGetProcFn>(dlsym(egl, "eglGetProcAddress")) : nullptr;
+
+  gGlIsEnabled = reinterpret_cast<GlIsEnabledFn>(dlsym(gles, "glIsEnabled"));
+  void *enableA = dlsym(gles, "glEnable");
+  void *disableA = dlsym(gles, "glDisable");
+  // The game may fetch the functions through eglGetProcAddress, which can return other entry points.
+  void *enableB = eglGet ? eglGet("glEnable") : nullptr;
+  void *disableB = eglGet ? eglGet("glDisable") : nullptr;
+  if (enableB == enableA) enableB = nullptr;
+  if (disableB == disableA) disableB = nullptr;
+  std::snprintf(line, sizeof(line), "GL entry points: lib %p/%p, egl %p/%p, glIsEnabled %p", enableA, disableA,
+                enableB, disableB, reinterpret_cast<void *>(gGlIsEnabled));
+  diag(line);
+
+  bool any = false;
+  if (enableA && disableA) any = hookGlPair<0>(enableA, disableA) || any;
+  if (enableB && disableB) any = hookGlPair<1>(enableB, disableB) || any;
+  gGlReady.store(any);
+  diag(any ? "inside-block view is ready" : "inside-block view could not be set up");
+  return any;
+}
+
 // ---- detour ---------------------------------------------------------------
 // Only touched from the render thread.
 struct FreecamState {
@@ -427,6 +584,17 @@ void onModuleKeybind(std::string_view, std::string_view key, bool isDown) {
     }
     return;
   }
+  if (slot == kInside) {
+    if (isDown) {
+      const bool next = !gInsideView.load();
+      if (next && !installGlHooks()) {
+        diag("inside-block view stays off");
+        return;
+      }
+      gInsideView = next;
+    }
+    return;
+  }
   if (isDown) gPressedAtMs[slot].store(nowMs(), std::memory_order_relaxed);
   gHeld[slot].store(isDown, std::memory_order_relaxed);
 }
@@ -452,7 +620,8 @@ bool registerMenu() {
   pl::modmenu::ModuleBuilder builder(kModuleId, "Freecam");
   builder.description("Detached camera like the Java Edition freecam. The toggle key leaves the camera in place "
                       "and the movement keys fly it around at the speed set below. Press the toggle key again to "
-                      "return to the player. Bind all keys here first.")
+                      "return to the player. Bind all keys here first. The experimental Inside-Block View key "
+                      "draws block faces from behind while the freecam is on, to avoid the black screen inside blocks.")
       .modId(gModId)
       .defaultEnabled(gMaster.load())
       .onToggle(onModuleToggle)
