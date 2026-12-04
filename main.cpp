@@ -9,7 +9,16 @@
 // own setupCamera() has run, the view matrix is a pure rotation (the world is drawn relative to
 // the camera). The mod keeps its own world position for the free camera, works out how far that
 // is from where the game put the camera, and adds that offset to the translation column of the
-// view matrix (and to the game's copy of it). Nothing else in the game is touched.
+// view matrix (and to the game's copy of it).
+//
+// The one other thing it touches: player+kPlayerRotationPtrOffset (found by the debug probe
+// further down) is a pointer to the player's rotation (pitch/yaw + the previous-tick pair used
+// for interpolation). setupCamera reads this to build the view matrix, and the player model's
+// own rendering reads it too - that's why turning the freecam used to turn the player's body and
+// head. The fix: snapshot those 4 floats when freecam turns on, then write that snapshot straight
+// back every frame right after the original setupCamera() runs. The view matrix still gets this
+// frame's turn (so the freecam keeps looking around freely); the player's own copy gets stomped
+// back to the snapshot before anything else reads it, so the body/head stay still.
 //
 // Signatures.hpp (namespace f5nc) sits next to this file; it holds the byte patterns and offsets.
 
@@ -210,6 +219,20 @@ bool safeRead(const void *address, void *out, std::size_t size) {
   const auto value = reinterpret_cast<std::uintptr_t>(address);  // syscall unavailable here
   if (value < 0x10000 || (value & 0x3) != 0) return false;
   std::memcpy(out, address, size);
+  return true;
+}
+
+bool safeWrite(void *address, const void *in, std::size_t size) {
+  if (!address) return false;
+  struct iovec local{const_cast<void *>(in), size};
+  struct iovec remote{address, size};
+  const long put = syscall(SYS_process_vm_writev, getpid(), &local, 1UL, &remote, 1UL, 0UL);
+  if (put == static_cast<long>(size)) return true;
+  if (put >= 0 || errno == EFAULT) return false;
+  if (errno != ENOSYS && errno != EPERM) return false;
+  const auto value = reinterpret_cast<std::uintptr_t>(address);
+  if (value < 0x10000 || (value & 0x3) != 0) return false;
+  std::memcpy(address, in, size);
   return true;
 }
 
@@ -469,20 +492,49 @@ bool installGlHooks() {
   return any;
 }
 
-// ---- debug probe: where does the game keep the player's look rotation? ------
-// Keeping the player's head still while the camera looks around needs the place where the game
-// stores the player's yaw/pitch, and that is not known for 1.26.66.1. This probe finds it. When
-// the Probe key is pressed it records, 32 times over about ten seconds: the first 0x1800 bytes of
-// the local player object, the first 0x80 bytes of every object those bytes point to, and the
-// rotation part of the view matrix. The numbers that follow the view rotation while you look
-// around are the rotation. Everything goes to Freecam-probe.bin and is analysed offline.
+// ---- player / rotation lookup -----------------------------------------------
+// Found via the probe below: player+kPlayerRotationPtrOffset is a pointer to the rotation
+// component (4 floats: pitch, yaw, pitchOld, yawOld - the pair the game uses to interpolate
+// the rendered body/head between ticks). Freezing all 4 while freecam is on keeps the player
+// visually still even though setupCamera (and so the freecam view) keeps turning, because the
+// original setupCamera call already captured this frame's turn into the view matrix before the
+// freeze write below runs.
+constexpr std::size_t kClientInstancePlayerSlot = 0x130;  // ClientInstance::getLocalPlayer in 1.26.66.1
+constexpr std::size_t kPlayerRotationPtrOffset = 0x238;   // 1.26.66.1
+constexpr std::size_t kPlayerRotationBytes = 16;
+
+void *resolveLocalPlayer(void *camera) {
+  void *owner = nullptr;
+  void **vtable = nullptr;
+  void *playerFn = nullptr;
+  if (!safeRead(field<void *>(camera, gOwnerOffset), &owner, sizeof(owner)) || !owner) return nullptr;
+  if (!safeRead(owner, &vtable, sizeof(vtable)) || !vtable) return nullptr;
+  if (!safeRead(field<void *>(vtable, kClientInstancePlayerSlot), &playerFn, sizeof(playerFn)) ||
+      !inGameCode(playerFn)) {
+    return nullptr;
+  }
+  return reinterpret_cast<void *(*)(void *)>(playerFn)(owner);
+}
+
+void *resolvePlayerRotation(void *camera) {
+  void *player = resolveLocalPlayer(camera);
+  if (!player) return nullptr;
+  void *rot = nullptr;
+  if (!safeRead(field<void *>(player, kPlayerRotationPtrOffset), &rot, sizeof(rot))) return nullptr;
+  return rot;
+}
+
+// ---- debug probe: dumps player memory so new offsets can be found this way --
+// When the Probe key is pressed it records, 32 times over about ten seconds: the first 0x1800
+// bytes of the local player object, the first 0x80 bytes of every object those bytes point to,
+// and the rotation part of the view matrix. Everything goes to Freecam-probe.bin and is
+// analysed offline by correlating candidate offsets against the view matrix's rotation.
 // The probe only READS memory (safeRead cannot crash) and never writes to the game.
 //
 // File format (little endian), one record per sample:
 //   u32 'FPB1' (0x31425046), u32 sample, u32 call, f32 matrix[12] (first 12 floats of the view matrix),
 //   u64 playerPtr, u64 playerRegistry (player+0x10), u32 playerId (player+0x18), u32 blockCount,
 //   blockCount x { u32 sourceOffset (0xFFFFFFFF = the player object itself), u32 length, u64 pointer, bytes }
-constexpr std::size_t kClientInstancePlayerSlot = 0x130;  // ClientInstance::getLocalPlayer in 1.26.66.1
 constexpr std::size_t kProbePlayerBytes = 0x1800;
 constexpr std::size_t kProbePointerBytes = 0x80;
 constexpr std::size_t kProbeMaxPointers = 160;
@@ -558,17 +610,8 @@ void probeStep(void *camera, void *context, int call) {
   }
   if ((call - state.startCall) % kProbeEvery != 0) return;
 
-  // Find the local player the same way the game does: ClientInstance vtable slot 0x130.
   float *matrix = gMatrixTop ? gMatrixTop(context) : nullptr;
-  void *owner = nullptr;
-  void **vtable = nullptr;
-  void *playerFn = nullptr;
-  void *player = nullptr;
-  const bool found = matrix && safeRead(field<void *>(camera, gOwnerOffset), &owner, sizeof(owner)) && owner &&
-                     safeRead(owner, &vtable, sizeof(vtable)) && vtable &&
-                     safeRead(field<void *>(vtable, kClientInstancePlayerSlot), &playerFn, sizeof(playerFn)) &&
-                     inGameCode(playerFn);
-  if (found) player = reinterpret_cast<void *(*)(void *)>(playerFn)(owner);
+  void *player = matrix ? resolveLocalPlayer(camera) : nullptr;
   if (!player) {
     if (++state.failures > 8) {
       diag("probe cancelled: the local player could not be found (are you inside a world?)");
@@ -645,6 +688,8 @@ struct FreecamState {
   float pos[3] = {0, 0, 0};      // where the free camera is (world space)
   float lastCam[3] = {0, 0, 0};  // where the game put the camera on the previous call
   std::chrono::steady_clock::time_point last{};
+  bool rotCaptured = false;
+  float rot[4] = {0, 0, 0, 0};   // frozen pitch, yaw, pitchOld, yawOld
 };
 FreecamState gFc;
 
@@ -690,9 +735,11 @@ void setupCameraDetour(void *camera, void *context, float extra) {
     std::memcpy(gFc.pos, cam, sizeof(cam));  // start from wherever the game camera is now
     gFc.active = true;
     dt = 0.0f;
+    void *rot = resolvePlayerRotation(camera);
+    gFc.rotCaptured = rot && safeRead(rot, gFc.rot, kPlayerRotationBytes);
     char line[160];
-    std::snprintf(line, sizeof(line), "freecam on at %.2f %.2f %.2f speed %.1f", cam[0], cam[1], cam[2],
-                  gSpeed.load());
+    std::snprintf(line, sizeof(line), "freecam on at %.2f %.2f %.2f speed %.1f rotFreeze=%d", cam[0], cam[1], cam[2],
+                  gSpeed.load(), gFc.rotCaptured ? 1 : 0);
     diag(line);
   }
 
@@ -734,6 +781,10 @@ void setupCameraDetour(void *camera, void *context, float extra) {
   }
   *field<float>(camera, gViewCopyOffset) += t[2];
   if (gCameraDeps) gCameraDeps(context);
+
+  if (gFc.rotCaptured) {
+    if (void *rot = resolvePlayerRotation(camera)) safeWrite(rot, gFc.rot, kPlayerRotationBytes);
+  }
 
   if (call % 300 == 0 && gReports.fetch_add(1) < 12) {
     char line[220];
