@@ -12,7 +12,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 
 def make_manifest(library_name: str) -> dict:
@@ -22,7 +22,7 @@ def make_manifest(library_name: str) -> dict:
         "author": "AI-generated (Claude)",
         "description": (
             "Detached freecam like Java Edition: toggle key, movement keys and a fly speed slider "
-            "(1-100 blocks/sec) in the mod menu."
+            "(1-100 blocks/sec), and your own player visible with a customisable cracked look."
         ),
         "version": VERSION,
         "entry": library_name,

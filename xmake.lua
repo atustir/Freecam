@@ -38,7 +38,7 @@ target("Freecam")
 
     if is_plat("android") then
         add_cxflags("-fPIC", "-fno-rtti", {force = true})
-        add_links("android", "log")
+        add_links("android", "log", "GLESv3", "EGL")
     end
 
     -- Stop early instead of producing an empty library when main.cpp is not in the repo.

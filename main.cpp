@@ -1,38 +1,17 @@
-// Freecam - LeviLauncher (Android) native mod for Minecraft Bedrock 1.26.x
+// Freecam - LeviLauncher (Android) native mod for Minecraft Bedrock 1.26.70.3.
 //
-// A detached camera like the Java Edition freecam mods: press the toggle key and the camera
-// stays where it is while you fly it around with the movement keys. Press the toggle key
-// again and the view snaps back to the player. The fly speed is a slider (1 - 100 blocks/s).
+// main.cpp   detached camera (view matrix translation), mod menu, installation
+// Player.cpp own player while the freecam is on: third person so the game draws the real body
+//            (all animations come from the game), frozen look, plain tint fallback
+// SkinLook.cpp / Crack.hpp  cracked look: swaps the skin texture in OpenGL ES
 //
-// How it works: the hook, the three signatures and the camera layout detection are the same
-// as in the F5 Camera Noclip mod (they come from SmoothPerspective 1.0.0-hf4). After the game's
-// own setupCamera() has run, the view matrix is a pure rotation (the world is drawn relative to
-// the camera). The mod keeps its own world position for the free camera, works out how far that
-// is from where the game put the camera, and adds that offset to the translation column of the
-// view matrix (and to the game's copy of it).
-//
-// Look direction, two pieces of game state are involved:
-//  1. player+kPlayerRotationPtrOffset -> the player's rotation (pitch/yaw + the previous-tick pair
-//     used for interpolation). The player model renders from it, so while freecam is on it is
-//     snapshotted and written back every frame right after the original setupCamera() runs: the
-//     body/head stay still while the view keeps turning.
-//  2. The camera component's orientation quaternion (component+0x30). The view matrix is built from it
-//     and the game copies it into the player (UpdatePlayerFromCamera), so it keeps turning during
-//     freecam and used to drag the player's view with it when freecam ended. It is found by hooking
-//     the game's quaternion-to-matrix helper (the first call inside setupCamera), saved when freecam
-//     turns on and written back, together with the player rotation, just before the first normal
-//     frame after freecam turns off.
-//
-// STATUS (14 Dec 2026): the 1.26.70.3 offsets and the quaternion restore come from static analysis
-// of that library and are not confirmed on a device yet. Whatever fails is logged in the diag file
-// ("rotFreeze", "quatSaved", "restore look", "after off" lines). If the view still snaps after
-// switching off, the game keeps another copy of the look direction (BedrockTools also restores
-// MoveInputComponent::mCameraOrientation); the "after off" lines show whether the quaternion
-// was changed again after the restore.
-//
-// Signatures.hpp (namespace f5nc) sits next to this file; it holds the byte patterns and offsets.
+// Camera hook, its signatures and layout detection come from F5 Camera Noclip / SmoothPerspective.
+// Not confirmed on a device; every step writes a line to Freecam-diag.txt.
 
 #include "Signatures.hpp"
+#include "Memory.hpp"
+#include "Player.hpp"
+#include "SkinLook.hpp"
 
 #include <pl/Logger.hpp>
 #include <pl/Mod.hpp>
@@ -45,13 +24,10 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <link.h>
-#include <sys/syscall.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -73,6 +49,8 @@ constexpr std::string_view kKeySpeed = "speed";
 constexpr float kMinSpeed = 1.0f;  // blocks per second
 constexpr float kMaxSpeed = 100.0f;
 constexpr float kDefaultSpeed = 10.0f;
+using fc::safeRead;
+using fc::crack::Style;
 
 constexpr float kMaxStep = 0.1f;            // longest frame time that is used for movement (seconds)
 constexpr float kRestartGap = 2.0f;         // no camera call for this long = world was left, start over
@@ -80,18 +58,12 @@ constexpr float kTeleportDistance = 64.0f;  // the game camera jumped this far =
 constexpr long long kPulseMs = 200;         // see isHeld()
 
 // One entry per key in the mod menu. Order matters: kToggle first.
-enum Slot : int { kToggle, kForward, kBack, kLeft, kRight, kUp, kDown, kInside, kProbe, kSlotCount };
-constexpr std::string_view kSlotId[kSlotCount] = {"toggle", "forward", "back",   "left", "right",
-                                                  "up",     "down",    "inside", "probe"};
-constexpr const char *kSlotLabel[kSlotCount] = {"Toggle Freecam",
-                                                "Move Forward",
-                                                "Move Back",
-                                                "Move Left",
-                                                "Move Right",
-                                                "Move Up",
-                                                "Move Down",
-                                                "Inside-Block View (experimental)",
-                                                "Probe Look State (debug)"};
+enum Slot : int { kToggle, kForward, kBack, kLeft, kRight, kUp, kDown, kInside, kSlotCount };
+constexpr std::string_view kSlotId[kSlotCount] = {"toggle", "forward", "back", "left",  "right",
+                                                  "up",     "down",    "inside"};
+constexpr const char *kSlotLabel[kSlotCount] = {"Toggle Freecam", "Move Forward", "Move Back",
+                                                "Move Left",      "Move Right",   "Move Up",
+                                                "Move Down",      "Inside-Block View (experimental)"};
 
 // ---- state ----------------------------------------------------------------
 std::atomic_bool gRuntimeEnabled{false};  // mod enabled in LeviLauncher
@@ -102,6 +74,43 @@ std::atomic_int gKeyCode[kSlotCount];  // 0 = unbound
 std::atomic_bool gHeld[kSlotCount];
 std::atomic<long long> gPressedAtMs[kSlotCount];
 std::atomic_bool gSawRelease{false};
+std::atomic_uint gEpoch{0};  // counts switch-ons
+
+// Fake player settings (colours are 0xRRGGBB)
+std::atomic_bool gFake{true}, gLook{true}, gAnimate{true};
+std::atomic<std::uint32_t> gCrack1{Style{}.crack1}, gCrack2{Style{}.crack2}, gFill{Style{}.fill};
+std::atomic<float> gOpacity{Style{}.opacity};
+
+struct BoolSetting { const char *key, *label; std::atomic_bool *value; };
+struct ColorSetting { const char *key, *label; std::atomic<std::uint32_t> *value; };
+const BoolSetting kBools[] = {{"fake", "Show Your Player In Freecam", &gFake},
+                              {"look", "Crack Look", &gLook},
+                              {"animate", "Animate Cracks", &gAnimate}};
+const ColorSetting kColors[] = {{"crack1", "Crack Colour", &gCrack1},
+                                {"crack2", "Crack Fade Colour", &gCrack2},
+                                {"fill", "Body Colour (between cracks)", &gFill}};
+
+void pushStyle() {
+    fc::skin::setStyle({gCrack1.load(), gCrack2.load(), gFill.load(), gOpacity.load(), gAnimate.load()});
+}
+
+bool parseColor(std::string text, std::uint32_t &out) {
+    const bool hashed = !text.empty() && text[0] == '#';
+    if (hashed) text.erase(0, 1);
+    const bool hex = (hashed || text.size() == 6 || text.size() == 8) &&
+                     text.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+    char *end = nullptr;
+    const long long value = std::strtoll(text.c_str(), &end, hex ? 16 : 10);
+    if (end == text.c_str() || *end) return false;
+    out = static_cast<std::uint32_t>(value) & 0xFFFFFFu;
+    return true;
+}
+
+std::string colorText(std::uint32_t rgb) {
+    char text[10];
+    std::snprintf(text, sizeof(text), "#%06X", rgb & 0xFFFFFFu);
+    return text;
+}
 
 std::string gModId;
 std::filesystem::path gConfigPath;
@@ -163,6 +172,9 @@ void saveConfig() {
         j["master"] = gMaster.load();
         j["speed"] = gSpeed.load();
         for (int i = 0; i < kSlotCount; ++i) j["key_" + std::string(kSlotId[i])] = gKeyCode[i].load();
+        for (const auto &b : kBools) j[b.key] = b.value->load();
+        for (const auto &c : kColors) j[c.key] = colorText(c.value->load());
+        j["opacity"] = gOpacity.load();
         std::error_code ec;
         std::filesystem::create_directories(gConfigPath.parent_path(), ec);
         std::ofstream out(gConfigPath, std::ios::trunc);
@@ -182,6 +194,14 @@ void loadConfig() {
         if (j.contains("speed") && j["speed"].is_number()) {
             gSpeed = std::clamp(j["speed"].get<float>(), kMinSpeed, kMaxSpeed);
         }
+        for (const auto &b : kBools) {
+            if (j.contains(b.key) && j[b.key].is_boolean()) *b.value = j[b.key].get<bool>();
+        }
+        for (const auto &c : kColors) {
+            std::uint32_t rgb = 0;
+            if (j.contains(c.key) && j[c.key].is_string() && parseColor(j[c.key].get<std::string>(), rgb)) *c.value = rgb;
+        }
+        if (j.contains("opacity") && j["opacity"].is_number()) gOpacity = std::clamp(j["opacity"].get<float>(), 0.0f, 1.0f);
         for (int i = 0; i < kSlotCount; ++i) {
             const std::string name = "key_" + std::string(kSlotId[i]);
             if (j.contains(name) && j[name].is_number_integer()) gKeyCode[i] = j[name].get<int>();
@@ -194,13 +214,6 @@ void loadConfig() {
 template <typename T>
 T *field(void *base, std::size_t byteOffset) {
     return reinterpret_cast<T *>(static_cast<char *>(base) + byteOffset);
-}
-
-std::uintptr_t gBase = 0;  // load address of libminecraftpe.so
-
-std::uintptr_t rel(const void *p) {
-    const auto v = reinterpret_cast<std::uintptr_t>(p);
-    return (gBase && v >= gBase) ? v - gBase : v;
 }
 
 // ---- diagnostics ----------------------------------------------------------
@@ -220,69 +233,6 @@ void diag(const char *text) {
     };
     if (!gConfigPath.empty()) append((gConfigPath.parent_path() / "diag.txt").string());
     append("/storage/emulated/0/Download/Freecam-diag.txt");
-}
-
-// ---- safe memory access ---------------------------------------------------
-bool safeRead(const void *address, void *out, std::size_t size) {
-    if (!address) return false;
-    struct iovec local {
-        out, size
-    };
-    struct iovec remote {
-        const_cast<void *>(address), size
-    };
-    const long got = syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL);
-    if (got == static_cast<long>(size)) return true;
-    if (got >= 0 || errno == EFAULT) return false;
-    if (errno != ENOSYS && errno != EPERM) return false;
-    const auto value = reinterpret_cast<std::uintptr_t>(address);  // syscall unavailable here
-    if (value < 0x10000 || (value & 0x3) != 0) return false;
-    std::memcpy(out, address, size);
-    return true;
-}
-
-bool safeWrite(void *address, const void *in, std::size_t size) {
-    if (!address) return false;
-    struct iovec local {
-        const_cast<void *>(in), size
-    };
-    struct iovec remote {
-        address, size
-    };
-    const long put = syscall(SYS_process_vm_writev, getpid(), &local, 1UL, &remote, 1UL, 0UL);
-    if (put == static_cast<long>(size)) return true;
-    if (put >= 0 || errno == EFAULT) return false;
-    if (errno != ENOSYS && errno != EPERM) return false;
-    const auto value = reinterpret_cast<std::uintptr_t>(address);
-    if (value < 0x10000 || (value & 0x3) != 0) return false;
-    std::memcpy(address, in, size);
-    return true;
-}
-
-std::uintptr_t gCodeLow = 0, gCodeHigh = 0;  // executable part of libminecraftpe.so
-std::uintptr_t gModLow = 0, gModHigh = 0;    // the whole library
-
-int collectModule(struct dl_phdr_info *info, size_t, void *) {
-    if (!info->dlpi_name || !std::strstr(info->dlpi_name, kLibrary)) return 0;
-    gBase = info->dlpi_addr;
-    for (int i = 0; i < info->dlpi_phnum; ++i) {
-        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
-        if (ph.p_type != PT_LOAD) continue;
-        const std::uintptr_t lo = info->dlpi_addr + ph.p_vaddr;
-        const std::uintptr_t hi = lo + ph.p_memsz;
-        if (!gModLow || lo < gModLow) gModLow = lo;
-        if (hi > gModHigh) gModHigh = hi;
-        if (ph.p_flags & PF_X) {
-            if (!gCodeLow || lo < gCodeLow) gCodeLow = lo;
-            if (hi > gCodeHigh) gCodeHigh = hi;
-        }
-    }
-    return 1;
-}
-
-bool inGameCode(const void *address) {
-    const auto value = reinterpret_cast<std::uintptr_t>(address);
-    return gCodeLow && value >= gCodeLow && value < gCodeHigh;
 }
 
 // ---- layout detection -----------------------------------------------------
@@ -513,299 +463,38 @@ bool installGlHooks() {
     return any;
 }
 
-// ---- player / rotation lookup -----------------------------------------------
-// Found via the probe below: player+kPlayerRotationPtrOffset is a pointer to the rotation
-// component (4 floats: pitch, yaw, pitchOld, yawOld - the pair the game uses to interpolate
-// the rendered body/head between ticks). Freezing all 4 while freecam is on keeps the player
-// visually still even though setupCamera (and so the freecam view) keeps turning, because the
-// original setupCamera call already captured this frame's turn into the view matrix before the
-// freeze write below runs.
-//
-// Game version 1.26.70.3 (found by static analysis of that library, not yet confirmed on a device):
-// ClientInstance::getLocalPlayer is owner vtable +0xa0 (it was +0x130 in 1.26.66.1) and the rotation
-// pointer is player+0x240 (it was +0x238). Stale values here are why the head followed the freecam
-// again after the update. The slot is verified by a code fingerprint before it is called, and the
-// rotation block is sanity-checked before it is frozen.
-constexpr std::size_t kClientInstancePlayerSlot = 0xa0;
-constexpr std::size_t kPlayerSlotScanEnd = 0x400;
-constexpr std::size_t kPlayerRotationPtrOffset = 0x240;
-constexpr std::size_t kPlayerRotationBytes = 16;
-// First words of ClientInstance::getLocalPlayer in 1.26.70.3 (RVA 0x90b9794): words 0-9 and word 19.
-constexpr std::uint32_t kPlayerFnPrint[10] = {0xD10143FF, 0xA9037BFD, 0xA9044FF4, 0x9100C3FD, 0xD53BD054,
-                                              0xAA0003F3, 0x910023E0, 0xF9401688, 0x9108A261, 0xF81F83A8};
-constexpr std::uint32_t kPlayerFnTail = 0x91096261;
-// Start of the game's quaternion-to-matrix helper (RVA 0x8f5ab20 in 1.26.70.3). setupCamera calls it first
-// with the camera component's orientation quaternion (component+0x30), which is how the mod finds that quaternion.
-constexpr std::string_view kQuatMatrixSig =
-    "28 00 80 52 E0 03 22 1E E1 03 22 1E 02 01 22 1E E3 03 22 1E 49 00 80 52 E4 03 22 1E 00 04 01 2D 00 01 22 1E E1 "
-    "03 22 1E 02 0C 00 2D E2 03 22 1E E3 03 22 1E 04 00 02 2D E0 03 22 1E 04 01 22 1E";
+// ---- own body while the freecam is on ------------------------------------
+bool bodyShown() { return effectActive() && gFake.load(std::memory_order_relaxed); }
+unsigned lookSession() { return effectActive() ? gEpoch.load(std::memory_order_relaxed) : 0; }
 
-void *resolveOwner(void *camera) {
-    void *owner = nullptr;
-    if (!safeRead(field<void *>(camera, gOwnerOffset), &owner, sizeof(owner))) return nullptr;
-    return owner;
+// Plain colour instead of cracks when the skin texture has not been replaced after a few seconds
+// (unreadable skin, different renderer, ...).
+std::atomic_int gUncracked{0};
+
+bool plainTint(float *rgba) {
+    if (!bodyShown() || !gLook.load(std::memory_order_relaxed) || gUncracked.load() < 240) return false;
+    const std::uint32_t fill = gFill.load();
+    for (int i = 0; i < 3; ++i) rgba[i] = fc::crack::channel(fill, i) / 255.0f;
+    rgba[3] = gOpacity.load();
+    return true;
 }
 
-bool isPlayerGetter(const void *fn) {
-    std::uint32_t code[20];
-    if (!safeRead(fn, code, sizeof(code))) return false;
-    for (std::size_t i = 0; i < 10; ++i) {
-        if (code[i] != kPlayerFnPrint[i]) return false;
+void updateBody(void *camera) {
+    void *client = nullptr;
+    if (safeRead(field<void *>(camera, gOwnerOffset), &client, sizeof(client)) && client) fc::player::refresh(client);
+
+    const bool cracked = bodyShown() && gLook.load(std::memory_order_relaxed);
+    fc::skin::setActive(cracked);
+    static unsigned frame = 0;
+    static bool was = false;
+    if (cracked && (!was || frame % 60 == 0)) {
+        static std::vector<std::uint8_t> pixels;
+        int width = 0, height = 0;
+        if (fc::player::readSkin(pixels, width, height)) fc::skin::setSkin(pixels.data(), width, height);
     }
-    return code[19] == kPlayerFnTail;
-}
-
-// Finds the vtable slot whose function matches the getLocalPlayer fingerprint (0 = not found).
-std::size_t findPlayerSlot(void **vtable) {
-    static void **cachedTable = nullptr;
-    static std::size_t cachedSlot = 0;
-    if (cachedTable == vtable) return cachedSlot;
-
-    const auto matches = [&](std::size_t slot) {
-        void *fn = nullptr;
-        return safeRead(field<void *>(vtable, slot), &fn, sizeof(fn)) && inGameCode(fn) && isPlayerGetter(fn);
-    };
-    std::size_t found = matches(kClientInstancePlayerSlot) ? kClientInstancePlayerSlot : 0;
-    for (std::size_t slot = 8; !found && slot <= kPlayerSlotScanEnd; slot += 8) {
-        if (matches(slot)) found = slot;
-    }
-    cachedTable = vtable;
-    cachedSlot = found;
-    char line[120];
-    std::snprintf(line, sizeof(line), "getLocalPlayer vtable slot: %#zx (0 = fingerprint not found, freeze off)", found);
-    diag(line);
-    return found;
-}
-
-void *resolveLocalPlayer(void *camera) {
-    void *owner = nullptr;
-    void **vtable = nullptr;
-    void *playerFn = nullptr;
-    if (!safeRead(field<void *>(camera, gOwnerOffset), &owner, sizeof(owner)) || !owner) return nullptr;
-    if (!safeRead(owner, &vtable, sizeof(vtable)) || !vtable) return nullptr;
-    const std::size_t slot = findPlayerSlot(vtable);
-    if (!slot) return nullptr;
-    if (!safeRead(field<void *>(vtable, slot), &playerFn, sizeof(playerFn)) || !inGameCode(playerFn)) return nullptr;
-    return reinterpret_cast<void *(*)(void *)>(playerFn)(owner);
-}
-
-// pitch is degrees (+ = looking down); the view matrix says the same thing through -forward.y = matrix[6].
-bool plausibleRotation(const float *r, const float *matrix) {
-    for (int i = 0; i < 4; ++i) {
-        if (!std::isfinite(r[i])) return false;
-    }
-    if (std::fabs(r[0]) > 90.5f || std::fabs(r[2]) > 90.5f) return false;
-    if (r[0] == 0.0f && r[1] == 0.0f && r[2] == 0.0f && r[3] == 0.0f) return false;
-    const float expected = std::asin(std::clamp(matrix[6], -1.0f, 1.0f)) * (180.0f / 3.14159265f);
-    return std::fabs(std::fabs(r[0]) - std::fabs(expected)) < 8.0f;
-}
-
-bool plausibleQuat(const float *q) {
-    float norm = 0.0f;
-    for (int i = 0; i < 4; ++i) {
-        if (!std::isfinite(q[i])) return false;
-        norm += q[i] * q[i];
-    }
-    return norm > 0.9f && norm < 1.1f;
-}
-
-void *resolvePlayerRotation(void *camera) {
-    void *player = resolveLocalPlayer(camera);
-    if (!player) return nullptr;
-    void *rot = nullptr;
-    if (!safeRead(field<void *>(player, kPlayerRotationPtrOffset), &rot, sizeof(rot))) return nullptr;
-    return rot;
-}
-
-// ---- debug probe: dumps game memory so new offsets can be found this way ----
-// When the Probe key is pressed it records, 32 times over about ten seconds, three objects: the
-// local player (first 0x1800 bytes), the camera object that setupCamera gets (first 0x1200 bytes)
-// and the ClientInstance (first 0x1800 bytes), plus the first 0x80 bytes of every object each of
-// them points to, plus the rotation part of the view matrix. It runs at the END of the camera
-// hook, i.e. after the freeze write, so with freecam ON the player rotation shows the frozen
-// values while anything that still follows the view matrix is the real look state that the game
-// copies back into the player when freecam goes off. The probe only READS memory (safeRead
-// cannot crash) and never writes to the game.
-// Use: switch freecam on FIRST, press the probe key, turn the view in every direction (also up
-// and down) for about 10 seconds. Analyse offline: correlate every float slot against the view
-// matrix rotation (yaw/pitch derived from it) and ignore the known player+0x238 rotation block.
-//
-// File format (little endian), one record per sample:
-// u32 'FPB3' (0x33425046), u32 sample, u32 call, u32 freecamOn,
-// f32 matrix[12] (first 12 floats of the view matrix), f32 camPos[3] (game camera position),
-// u64 playerPtr, u64 playerRegistry (player+0x10), u32 playerId (player+0x18), u32 blockCount,
-// blockCount x { u32 source, u32 length, u64 pointer, bytes }
-// source: 0xFFFFFFFF = the player object, 0xFFFFFFFE = the camera object, 0xFFFFFFFD = the
-// ClientInstance. Otherwise it is an object pointed to from one of those, and the source is
-// (group | byteOffsetInThatObject) with group 0 = player, 0x40000000 = camera, 0x20000000 =
-// ClientInstance.
-constexpr std::size_t kProbePlayerBytes = 0x1800;
-constexpr std::size_t kProbeCameraBytes = 0x1200;
-constexpr std::size_t kProbeOwnerBytes = 0x1800;
-constexpr std::size_t kProbePointerBytes = 0x80;
-constexpr std::size_t kProbeMaxPointers = 160;  // per dumped object
-constexpr int kProbeEvery = 15;                 // setupCamera calls between two samples (about 4 per second)
-constexpr int kProbeSamples = 32;
-
-std::atomic_bool gProbeArmed{false};
-std::atomic_bool gProbeRestart{false};
-std::string gProbePath = "/storage/emulated/0/Download/Freecam-probe.bin";
-
-struct ProbeState {
-    bool running = false;
-    int startCall = 0;
-    int sample = 0;
-    int failures = 0;
-};
-ProbeState gProbeState;  // render thread only
-
-// safeRead falls back to a plain copy if the syscall is blocked, which would crash on a bad pointer.
-// The probe follows pointers it knows nothing about, so it only runs if the syscall reports EFAULT
-// for an address that cannot be read.
-bool probeSyscallWorks() {
-    char sink[8];
-    struct iovec local {
-        sink, sizeof(sink)
-    };
-    struct iovec remote {
-        reinterpret_cast<void *>(0x1000), sizeof(sink)
-    };
-    const long got = syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL);
-    return got < 0 && errno == EFAULT;
-}
-
-void probeAppend(std::vector<std::uint8_t> &out, const void *data, std::size_t size) {
-    const auto *bytes = static_cast<const std::uint8_t *>(data);
-    out.insert(out.end(), bytes, bytes + size);
-}
-
-template <typename T>
-void probeAppendValue(std::vector<std::uint8_t> &out, T value) {
-    probeAppend(out, &value, sizeof(T));
-}
-
-void probeAppendBlock(std::vector<std::uint8_t> &out, std::uint32_t source, std::uint64_t pointer,
-                      const std::uint8_t *data, std::uint32_t length) {
-    probeAppendValue<std::uint32_t>(out, source);
-    probeAppendValue<std::uint32_t>(out, length);
-    probeAppendValue<std::uint64_t>(out, pointer);
-    probeAppend(out, data, length);
-}
-
-// Reads in 0x100-byte pieces; a piece that cannot be read stays zero.
-void probeReadChunked(const void *address, std::uint8_t *out, std::size_t size) {
-    std::memset(out, 0, size);
-    for (std::size_t at = 0; at < size; at += 0x100) {
-        safeRead(static_cast<const std::uint8_t *>(address) + at, out + at, std::min<std::size_t>(0x100, size - at));
-    }
-}
-
-// Appends the object itself and every object it points to as blocks; returns the object's bytes.
-std::vector<std::uint8_t> probeDumpObject(std::vector<std::uint8_t> &out, std::uint32_t &blocks, const void *object,
-                                          std::size_t bytes, std::uint32_t selfTag, std::uint32_t pointerGroup) {
-    std::vector<std::uint8_t> data(bytes);
-    probeReadChunked(object, data.data(), bytes);
-    probeAppendBlock(out, selfTag, reinterpret_cast<std::uintptr_t>(object), data.data(),
-                     static_cast<std::uint32_t>(bytes));
-    ++blocks;
-
-    std::vector<std::uint64_t> seen;
-    for (std::size_t offset = 0; offset + 8 <= bytes && seen.size() < kProbeMaxPointers; offset += 8) {
-        std::uint64_t value = 0;
-        std::memcpy(&value, data.data() + offset, sizeof(value));
-        if (value < 0x10000 || (value & 7) != 0) continue;
-        if (value >= gModLow && value < gModHigh) continue;  // vtables and other game data
-        if (std::find(seen.begin(), seen.end(), value) != seen.end()) continue;
-        std::uint8_t target[kProbePointerBytes];
-        if (!safeRead(reinterpret_cast<const void *>(static_cast<std::uintptr_t>(value)), target, sizeof(target)))
-            continue;
-        seen.push_back(value);
-        probeAppendBlock(out, pointerGroup | static_cast<std::uint32_t>(offset), value, target,
-                         static_cast<std::uint32_t>(sizeof(target)));
-        ++blocks;
-    }
-    return data;
-}
-
-void probeStep(void *camera, void *context, int call) {
-    ProbeState &state = gProbeState;
-    if (gProbeRestart.exchange(false)) {
-        state = ProbeState{};
-        if (!probeSyscallWorks()) {
-            diag("probe cancelled: reading unknown pointers is not safe here (process_vm_readv is blocked)");
-            gProbeArmed = false;
-            return;
-        }
-        state.running = true;
-        state.startCall = call;
-        if (FILE *file = std::fopen(gProbePath.c_str(), "wb")) std::fclose(file);
-        diag(effectActive() ? "probe started with freecam ON: turn the view in every direction (left, right, up, "
-                              "down) for about 10 seconds"
-                            : "probe started with freecam OFF: switch freecam on first and press the probe key again");
-    }
-    if (!state.running) {
-        gProbeArmed = false;
-        return;
-    }
-    if ((call - state.startCall) % kProbeEvery != 0) return;
-
-    float *matrix = gMatrixTop ? gMatrixTop(context) : nullptr;
-    void *player = matrix ? resolveLocalPlayer(camera) : nullptr;
-    if (!player) {
-        if (++state.failures > 8) {
-            diag("probe cancelled: the local player could not be found (are you inside a world?)");
-            state.running = false;
-            gProbeArmed = false;
-        }
-        return;
-    }
-
-    std::vector<std::uint8_t> body;
-    std::uint32_t blocks = 0;
-    const auto playerBytes = probeDumpObject(body, blocks, player, kProbePlayerBytes, 0xFFFFFFFFu, 0u);
-    probeDumpObject(body, blocks, camera, kProbeCameraBytes, 0xFFFFFFFEu, 0x40000000u);
-    if (void *owner = resolveOwner(camera))
-        probeDumpObject(body, blocks, owner, kProbeOwnerBytes, 0xFFFFFFFDu, 0x20000000u);
-
-    std::uint64_t registry = 0;
-    std::uint32_t id = 0;
-    std::memcpy(&registry, playerBytes.data() + 0x10, sizeof(registry));
-    std::memcpy(&id, playerBytes.data() + 0x18, sizeof(id));
-
-    float camPos[3] = {0, 0, 0};
-    safeRead(field<float>(camera, gPointAOffset), camPos, sizeof(camPos));
-
-    std::vector<std::uint8_t> record;
-    probeAppendValue<std::uint32_t>(record, 0x33425046u);
-    probeAppendValue<std::uint32_t>(record, static_cast<std::uint32_t>(state.sample));
-    probeAppendValue<std::uint32_t>(record, static_cast<std::uint32_t>(call));
-    probeAppendValue<std::uint32_t>(record, effectActive() ? 1u : 0u);
-    probeAppend(record, matrix, 12 * sizeof(float));
-    probeAppend(record, camPos, sizeof(camPos));
-    probeAppendValue<std::uint64_t>(record, reinterpret_cast<std::uintptr_t>(player));
-    probeAppendValue<std::uint64_t>(record, registry);
-    probeAppendValue<std::uint32_t>(record, id);
-    probeAppendValue<std::uint32_t>(record, blocks);
-    record.insert(record.end(), body.begin(), body.end());
-
-    if (FILE *file = std::fopen(gProbePath.c_str(), "ab")) {
-        std::fwrite(record.data(), 1, record.size(), file);
-        std::fclose(file);
-    }
-    if (state.sample == 0) {
-        char line[200];
-        std::snprintf(line, sizeof(line), "probe sample 0: freecam=%d player=%#llx id=%u blocks=%u bytes=%zu",
-                      effectActive() ? 1 : 0, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(player)),
-                      id, blocks, record.size());
-        diag(line);
-    }
-    if (++state.sample >= kProbeSamples) {
-        char line[200];
-        std::snprintf(line, sizeof(line), "probe finished: %d samples written to %s", state.sample, gProbePath.c_str());
-        diag(line);
-        state.running = false;
-        gProbeArmed = false;
-    }
+    was = cracked;
+    ++frame;
+    gUncracked = cracked && !fc::skin::applied() ? gUncracked.load() + 1 : 0;
 }
 
 // ---- detour ---------------------------------------------------------------
@@ -817,104 +506,44 @@ struct FreecamState {
     float pos[3] = {0, 0, 0};      // where the free camera is (world space)
     float lastCam[3] = {0, 0, 0};  // where the game put the camera on the previous call
     std::chrono::steady_clock::time_point last{};
-    bool rotCaptured = false;
-    float rot[4] = {0, 0, 0, 0};  // frozen pitch, yaw, pitchOld, yawOld
-    bool quatCaptured = false;
-    float quat[4] = {0, 0, 0, 1};  // camera component orientation (x, y, z, w) from before freecam was switched on
-    float *quatPtr = nullptr;      // where that quaternion lives (refreshed every frame)
-    int watch = 0;                 // frames-with-logging left after switching off
-    int watchTick = 0;
+    float offCam[3] = {0, 0, 0};  // game camera of the last normal frame (the eyes in first person)
+    std::chrono::steady_clock::time_point offTime{};
 };
 FreecamState gFc;
-
-using QuatMatrixFn = void (*)(float *, const float *);
-QuatMatrixFn gQuatMatrixOriginal = nullptr;
-thread_local bool tInSetupCamera = false;
-thread_local const float *tQuatSeen = nullptr;
-
-// Runs for every caller of the game's quaternion-to-matrix helper; it only records anything while
-// the original setupCamera is running on this thread, and keeps the first quaternion it is given.
-void quatMatrixDetour(float *out, const float *quat) {
-    if (tInSetupCamera && !tQuatSeen) tQuatSeen = quat;
-    if (gQuatMatrixOriginal) gQuatMatrixOriginal(out, quat);
-}
-
-// Puts the look direction back to what it was before the freecam, so nothing is left for the game to
-// copy into the player (the player view used to snap to where the freecam last looked).
-void restoreLook(void *camera) {
-    float quatNow[4] = {0, 0, 0, 0};
-    float rotNow[4] = {0, 0, 0, 0};
-    void *rot = gFc.rotCaptured ? resolvePlayerRotation(camera) : nullptr;
-    const bool quatRead = gFc.quatCaptured && gFc.quatPtr && safeRead(gFc.quatPtr, quatNow, sizeof(quatNow));
-    const bool rotRead = rot && safeRead(rot, rotNow, sizeof(rotNow));
-    if (quatRead) safeWrite(gFc.quatPtr, gFc.quat, sizeof(gFc.quat));
-    if (rotRead) safeWrite(rot, gFc.rot, kPlayerRotationBytes);
-    char line[300];
-    std::snprintf(line, sizeof(line),
-                  "restore look: quat=%d now %.3f,%.3f,%.3f,%.3f -> %.3f,%.3f,%.3f,%.3f | rot=%d now %.1f,%.1f -> "
-                  "%.1f,%.1f",
-                  quatRead ? 1 : 0, quatNow[0], quatNow[1], quatNow[2], quatNow[3], gFc.quat[0], gFc.quat[1],
-                  gFc.quat[2], gFc.quat[3], rotRead ? 1 : 0, rotNow[0], rotNow[1], gFc.rot[0], gFc.rot[1]);
-    diag(line);
-    gFc.quatCaptured = false;
-    gFc.watch = 6;
-    gFc.watchTick = 0;
-}
-
-// A few lines in the diag file after switching off, to see whether the game changed the look again.
-void watchLook(void *camera, const float *quat) {
-    if (gFc.watch <= 0 || ++gFc.watchTick % 10 != 0) return;
-    --gFc.watch;
-    float q[4] = {0, 0, 0, 0};
-    float r[4] = {0, 0, 0, 0};
-    const bool quatRead = quat && safeRead(quat, q, sizeof(q));
-    void *rot = resolvePlayerRotation(camera);
-    const bool rotRead = rot && safeRead(rot, r, sizeof(r));
-    char line[200];
-    std::snprintf(line, sizeof(line), "after off: quat=%d %.3f,%.3f,%.3f,%.3f rot=%d %.1f,%.1f", quatRead ? 1 : 0, q[0],
-                  q[1], q[2], q[3], rotRead ? 1 : 0, r[0], r[1]);
-    diag(line);
-}
 
 std::atomic_int gCalls{0};
 std::atomic_int gReports{0};
 
-void setupCameraBody(void *camera, void *context, float extra) {
-    // Switching off: restore before the game builds this frame's view, so there is no frame with the old look.
-    if (camera && gFc.active && !effectActive()) restoreLook(camera);
-
-    tQuatSeen = nullptr;
-    tInSetupCamera = true;
+void setupCameraDetour(void *camera, void *context, float extra) {
     if (gSetupCameraOriginal) gSetupCameraOriginal(camera, context, extra);
-    tInSetupCamera = false;
-    float *quat = const_cast<float *>(tQuatSeen);
     if (!camera || !context || !gMatrixTop || !gViewCopyOffset) return;
 
     const int call = gCalls.fetch_add(1, std::memory_order_relaxed);
     if (call == 0) diag("setupCamera hook is running");
+    updateBody(camera);
+
+    float cam[3];
+    if (!safeRead(field<float>(camera, gPointAOffset), cam, sizeof(cam))) return;
+    if (!std::isfinite(cam[0]) || !std::isfinite(cam[1]) || !std::isfinite(cam[2])) return;
+    const auto now = std::chrono::steady_clock::now();
 
     if (!effectActive()) {
         if (gFc.active) {
             gFc.active = false;
             diag("freecam off, the camera is back on the player");
         }
-        watchLook(camera, quat);
+        std::memcpy(gFc.offCam, cam, sizeof(cam));
+        gFc.offTime = now;
         return;
     }
 
     float *matrix = gMatrixTop(context);
     if (!matrix) return;
 
-    float cam[3];
-    if (!safeRead(field<float>(camera, gPointAOffset), cam, sizeof(cam))) return;
-    if (!std::isfinite(cam[0]) || !std::isfinite(cam[1]) || !std::isfinite(cam[2])) return;
-
-    const auto now = std::chrono::steady_clock::now();
     float dt = gFc.active ? std::chrono::duration<float>(now - gFc.last).count() : 0.0f;
     gFc.last = now;
 
-    const bool fresh = !gFc.active;
-    bool restart = fresh;
+    bool restart = !gFc.active;
     if (gFc.active) {
         const float jx = cam[0] - gFc.lastCam[0];
         const float jy = cam[1] - gFc.lastCam[1];
@@ -923,36 +552,16 @@ void setupCameraBody(void *camera, void *context, float extra) {
     }
     std::memcpy(gFc.lastCam, cam, sizeof(cam));
     if (restart) {
-        std::memcpy(gFc.pos, cam, sizeof(cam));  // start from wherever the game camera is now
+        // On switch-on start at the eyes, not at the third-person camera that shows the body.
+        const bool fromEyes = !gFc.active && now - gFc.offTime < std::chrono::milliseconds(500);
+        std::memcpy(gFc.pos, fromEyes ? gFc.offCam : cam, sizeof(cam));
         gFc.active = true;
         dt = 0.0f;
-        // Snapshot the look direction. Only a real switch-on replaces an earlier snapshot unconditionally; a
-        // restart in the middle of a session (teleport, long gap) keeps the old one if the new reading looks wrong.
-        if (fresh) gFc.quatCaptured = false;
-        float candidate[4] = {0, 0, 0, 0};
-        void *rot = resolvePlayerRotation(camera);
-        const bool rotRead = rot && safeRead(rot, candidate, kPlayerRotationBytes);
-        if (rotRead && plausibleRotation(candidate, matrix)) {
-            std::memcpy(gFc.rot, candidate, sizeof(candidate));
-            gFc.rotCaptured = true;
-        } else if (fresh) {
-            gFc.rotCaptured = false;
-        }
-        if (!gFc.quatCaptured && quat && safeRead(quat, gFc.quat, sizeof(gFc.quat)) && plausibleQuat(gFc.quat)) {
-            gFc.quatCaptured = true;
-        }
-        char line[300];
-        std::snprintf(line, sizeof(line),
-                      "freecam on at %.2f %.2f %.2f speed %.1f rotFreeze=%d (read=%d %.1f,%.1f,%.1f,%.1f matrixPitch=%.1f) "
-                      "quatSaved=%d (%.3f,%.3f,%.3f,%.3f)",
-                      cam[0], cam[1], cam[2], gSpeed.load(), gFc.rotCaptured ? 1 : 0, rotRead ? 1 : 0, candidate[0],
-                      candidate[1], candidate[2], candidate[3],
-                      std::asin(std::clamp(matrix[6], -1.0f, 1.0f)) * (180.0f / 3.14159265f), gFc.quatCaptured ? 1 : 0,
-                      gFc.quat[0], gFc.quat[1], gFc.quat[2], gFc.quat[3]);
+        char line[160];
+        std::snprintf(line, sizeof(line), "freecam on at %.2f %.2f %.2f (game camera %.2f %.2f %.2f) speed %.1f",
+                      gFc.pos[0], gFc.pos[1], gFc.pos[2], cam[0], cam[1], cam[2], gSpeed.load());
         diag(line);
     }
-    if (quat) gFc.quatPtr = quat;
-
     // The first time, check that the game's copy at viewCopy-0x38 really is the whole view matrix.
     float *copy = field<float>(camera, gViewCopyOffset - kViewMatrixZ);
     if (!gFc.copyChecked) {
@@ -982,19 +591,17 @@ void setupCameraBody(void *camera, void *context, float extra) {
     viewTranslation(matrix, offset, t);
     if (!std::isfinite(t[0]) || !std::isfinite(t[1]) || !std::isfinite(t[2])) return;
 
-    matrix[12] += t[0];
-    matrix[13] += t[1];
-    matrix[14] += t[2];
+    // Set (not add): in third person the game's own translation must not stay in the matrix.
+    const float delta[3] = {t[0] - matrix[12], t[1] - matrix[13], t[2] - matrix[14]};
+    matrix[12] = t[0];
+    matrix[13] = t[1];
+    matrix[14] = t[2];
     if (gFc.copyIsFullMatrix) {
-        copy[12] += t[0];
-        copy[13] += t[1];
+        copy[12] += delta[0];
+        copy[13] += delta[1];
     }
-    *field<float>(camera, gViewCopyOffset) += t[2];
+    *field<float>(camera, gViewCopyOffset) += delta[2];
     if (gCameraDeps) gCameraDeps(context);
-
-    if (gFc.rotCaptured) {
-        if (void *rot = resolvePlayerRotation(camera)) safeWrite(rot, gFc.rot, kPlayerRotationBytes);
-    }
 
     if (call % 300 == 0 && gReports.fetch_add(1) < 12) {
         char line[220];
@@ -1002,13 +609,6 @@ void setupCameraBody(void *camera, void *context, float extra) {
                       cam[0], cam[1], cam[2], gFc.pos[0], gFc.pos[1], gFc.pos[2], offset[0], offset[1], offset[2],
                       gSpeed.load());
         diag(line);
-    }
-}
-
-void setupCameraDetour(void *camera, void *context, float extra) {
-    setupCameraBody(camera, context, extra);
-    if (camera && context && gProbeArmed.load(std::memory_order_relaxed)) {
-        probeStep(camera, context, gCalls.load(std::memory_order_relaxed));
     }
 }
 
@@ -1037,15 +637,9 @@ void onModuleKeybind(std::string_view, std::string_view key, bool isDown) {
     if (slot == kToggle) {
         if (isDown) {
             const bool next = !gFreecamOn.load();
+            if (next) gEpoch.fetch_add(1);
             gFreecamOn = next;
             if (!next) releaseAllKeys();
-        }
-        return;
-    }
-    if (slot == kProbe) {
-        if (isDown) {
-            gProbeRestart = true;
-            gProbeArmed = true;
         }
         return;
     }
@@ -1071,6 +665,23 @@ void onModuleConfigChanged(std::string_view, std::string_view key, std::string_v
         const float parsed = std::strtof(text.c_str(), &end);
         if (end == text.c_str() || !std::isfinite(parsed)) return;
         gSpeed = std::clamp(parsed, kMinSpeed, kMaxSpeed);
+    } else if (key == "opacity") {
+        const float parsed = std::strtof(text.c_str(), &end);
+        if (end == text.c_str() || !std::isfinite(parsed)) return;
+        gOpacity = std::clamp(parsed, 0.0f, 1.0f);
+        pushStyle();
+    } else if (const auto *b = std::find_if(std::begin(kBools), std::end(kBools),
+                                            [&](const BoolSetting &e) { return key == e.key; });
+               b != std::end(kBools)) {
+        *b->value = text == "true" || text == "1";
+        pushStyle();
+    } else if (const auto *c = std::find_if(std::begin(kColors), std::end(kColors),
+                                            [&](const ColorSetting &e) { return key == e.key; });
+               c != std::end(kColors)) {
+        std::uint32_t rgb = 0;
+        if (!parseColor(text, rgb)) return;
+        *c->value = rgb;
+        pushStyle();
     } else {
         const int slot = slotFor(key);
         if (slot < 0) return;
@@ -1085,10 +696,8 @@ bool registerMenu() {
     pl::modmenu::ModuleBuilder builder(kModuleId, "Freecam");
     builder
         .description(
-            "Detached camera like the Java Edition freecam. The toggle key leaves the camera in place "
-            "and the movement keys fly it around at the speed set below. Press the toggle key again to "
-            "return to the player. Bind all keys here first. The experimental Inside-Block View key "
-            "draws block faces from behind while the freecam is on, to avoid the black screen inside blocks.")
+            "Detached camera like the Java Edition freecam. While it is on your own player stays visible with "
+            "a cracked crystal look. Bind the keys here first. The look settings only change what you see.")
         .modId(gModId)
         .defaultEnabled(gMaster.load())
         .onToggle(onModuleToggle)
@@ -1101,6 +710,15 @@ bool registerMenu() {
     }
     builder.config(std::string(kKeySpeed), "Fly Speed (blocks/sec)", pl::modmenu::ConfigType::SliderFloat,
                    std::to_string(gSpeed.load()), std::to_string(kMinSpeed), std::to_string(kMaxSpeed), "");
+
+    for (const auto &b : kBools) {
+        builder.config(b.key, b.label, pl::modmenu::ConfigType::Toggle, b.value->load() ? "true" : "false", "", "", "");
+    }
+    for (const auto &c : kColors) {
+        builder.config(c.key, c.label, pl::modmenu::ConfigType::Color, colorText(c.value->load()), "", "", "");
+    }
+    builder.config("opacity", "Body Colour Opacity", pl::modmenu::ConfigType::SliderFloat,
+                   std::to_string(gOpacity.load()), "0.0", "1.0", "");
 
     if (!builder.registerModule()) {
         logger().error("mod menu registration failed");
@@ -1120,27 +738,27 @@ bool install() {
         ~Guard() { gInsideDlopenResolve = previous; }
     } guard;
 
+    const std::string_view own[] = {fc::sig::Perspective,     fc::sig::LocalPlayer,     fc::sig::UpdatePlayer,
+                                    fc::sig::TurnDelta,       fc::sig::GetHeadRotation, fc::sig::SetHeadRotation,
+                                    fc::sig::ActorShaderParams};
     std::vector<std::string> patterns{std::string(f5nc::sig::SetupCamera), std::string(f5nc::sig::MatrixTop),
-                                      std::string(f5nc::sig::CameraDeps), std::string(kQuatMatrixSig)};
+                                      std::string(f5nc::sig::CameraDeps)};
+    for (const auto pattern : own) patterns.emplace_back(pattern);
     const auto resolved = pl::memory::resolveSignatures(patterns, kLibrary);
     const auto find = [&](std::string_view pattern) -> std::uintptr_t {
         const auto it = resolved.find(std::string(pattern));
         return it != resolved.end() ? it->second : 0;
     };
 
-    gBase = 0;
-    gCodeLow = gCodeHigh = gModLow = gModHigh = 0;
-    dl_iterate_phdr(collectModule, nullptr);
-
     const std::uintptr_t setupCamera = find(f5nc::sig::SetupCamera);
     const std::uintptr_t matrixTop = find(f5nc::sig::MatrixTop);
     const std::uintptr_t cameraDeps = find(f5nc::sig::CameraDeps);
-    const std::uintptr_t quatMatrix = find(kQuatMatrixSig);
     {
-        char line[180];
-        std::snprintf(line, sizeof(line), "signatures setupCamera=%d matrixTop=%d cameraDeps=%d quatMatrix=%d base=%#zx",
-                      setupCamera ? 1 : 0, matrixTop ? 1 : 0, cameraDeps ? 1 : 0, quatMatrix ? 1 : 0,
-                      rel(reinterpret_cast<void *>(gBase)));
+        int found = 0;
+        for (const auto pattern : own) found += find(pattern) ? 1 : 0;
+        char line[140];
+        std::snprintf(line, sizeof(line), "signatures setupCamera=%d matrixTop=%d cameraDeps=%d player=%d/7",
+                      setupCamera ? 1 : 0, matrixTop ? 1 : 0, cameraDeps ? 1 : 0, found);
         diag(line);
     }
 
@@ -1170,15 +788,12 @@ bool install() {
 
     diag("setupCamera hook installed");
 
-    if (quatMatrix) {
-        const int hooked = pl::memory::hook(reinterpret_cast<void *>(quatMatrix),
-                                            reinterpret_cast<void *>(quatMatrixDetour),
-                                            reinterpret_cast<void **>(&gQuatMatrixOriginal));
-        diag(hooked == 0 ? "quaternion helper hook installed" : "quaternion helper hook failed: no look restore");
-        if (hooked != 0) gQuatMatrixOriginal = nullptr;
-    } else {
-        diag("quaternion helper signature not found: no look restore");
-    }
+    fc::player::install({find(fc::sig::Perspective), find(fc::sig::LocalPlayer), find(fc::sig::UpdatePlayer),
+                         find(fc::sig::TurnDelta), find(fc::sig::GetHeadRotation), find(fc::sig::SetHeadRotation),
+                         find(fc::sig::ActorShaderParams)},
+                        {lookSession, bodyShown, plainTint, diag});
+    pushStyle();
+    fc::skin::install(diag);
     registerMenu();
     gInstalled.store(true, std::memory_order_release);
     return true;
@@ -1256,6 +871,7 @@ public:
         // The hook stays in place but passes straight through while gRuntimeEnabled is false.
         gRuntimeEnabled.store(false, std::memory_order_release);
         gFreecamOn.store(false, std::memory_order_release);
+        fc::skin::setActive(false);
         releaseAllKeys();
         saveConfig();
         return true;
@@ -1264,6 +880,7 @@ public:
     bool unload(pl::mod::ModContext &) {
         gRuntimeEnabled.store(false, std::memory_order_release);
         gFreecamOn.store(false, std::memory_order_release);
+        fc::skin::setActive(false);
         releaseAllKeys();
         saveConfig();
         return true;
